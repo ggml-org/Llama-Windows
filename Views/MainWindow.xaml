@@ -919,31 +919,38 @@
 
             <!-- Middle: update banner — shown (see CheckForAppUpdateAsync) only
                  when GitHub reports a release newer than the running version.
-                 Soft-yellow caution chrome; the link opens the release page in
-                 the default browser. Collapsed by default. -->
+                 Soft-yellow caution chrome; the whole pill is one link that
+                 opens the release page in the default browser. The Border
+                 paints the yellow and the HyperlinkButton fills it, so the
+                 button's own translucent hover/pressed fill layers over the
+                 yellow across the entire pill (an earlier version made only
+                 the version number clickable). Collapsed by default. -->
             <Border x:Name="UpdateBanner"
                     Grid.Column="1"
                     Visibility="Collapsed"
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center"
-                    Padding="10,3,6,3"
                     CornerRadius="6"
-                    Background="{ThemeResource SystemFillColorCautionBackgroundBrush}"
-                    AutomationProperties.Name="Update available">
-                <StackPanel Orientation="Horizontal" Spacing="4">
-                    <TextBlock Text="New version available"
-                               MaxWidth="160"
-                               VerticalAlignment="Center"
-                               FontSize="12"
-                               Foreground="{ThemeResource SystemFillColorCautionBrush}"
-                               TextTrimming="CharacterEllipsis" />
-                    <HyperlinkButton x:Name="UpdateLink"
-                                     Padding="4,0"
-                                     FontSize="12"
-                                     VerticalAlignment="Center"
-                                     AutomationProperties.Name="Open the release page"
-                                     ToolTipService.ToolTip="Open the release page in your browser" />
-                </StackPanel>
+                    Background="{ThemeResource SystemFillColorCautionBackgroundBrush}">
+                <HyperlinkButton x:Name="UpdateLink"
+                                 Padding="10,3"
+                                 CornerRadius="6"
+                                 AutomationProperties.Name="New version available, open the release page"
+                                 ToolTipService.ToolTip="Open the release page in your browser">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="New version available"
+                                   MaxWidth="160"
+                                   VerticalAlignment="Center"
+                                   FontSize="12"
+                                   Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <!-- The release tag, set by CheckForAppUpdateAsync. -->
+                        <TextBlock x:Name="UpdateVersionText"
+                                   VerticalAlignment="Center"
+                                   FontSize="12"
+                                   Foreground="{ThemeResource SystemFillColorCautionBrush}" />
+                    </StackPanel>
+                </HyperlinkButton>
             </Border>
 
             <!-- Right: action icons (replace the old footer buttons). Transparent

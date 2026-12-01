@@ -2322,7 +2322,7 @@ namespace LlamaApp.Views
                 void Apply()
                 {
                     if (update is null) return; // up to date, or the check failed (logged)
-                    UpdateLink.Content = update.Tag;
+                    UpdateVersionText.Text = update.Tag;
                     UpdateLink.NavigateUri = update.ReleasePageUrl;
                     UpdateBanner.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
                 }
