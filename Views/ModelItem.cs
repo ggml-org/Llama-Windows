@@ -887,6 +887,19 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
         if (Has("glm")) return "z";
         if (Has("nemotron")) return "nvidia";
         if (Has("nvidia")) return "nvidia";
+        // Laguna is Poolside's; Clef is Cloudflare's; LFM is Liquid AI's;
+        // Muse is Meta's; Inkling is Thinking Machines'.
+        if (Has("laguna")) return "poolside";
+        if (Has("poolside")) return "poolside";
+        if (Has("deepseek")) return "deepseek";
+        if (Has("clef")) return "cloudflare";
+        if (Has("cloudflare")) return "cloudflare";
+        if (Has("lfm")) return "liquid";
+        if (Has("liquid")) return "liquid";
+        if (Has("muse")) return "meta";
+        if (Has("meta")) return "meta";
+        if (Has("inkling")) return "inkling";
+        if (Has("thinking machines")) return "inkling";
 
         return null;
 

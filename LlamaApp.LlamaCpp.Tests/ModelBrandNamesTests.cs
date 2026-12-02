@@ -26,6 +26,11 @@ public sealed class LocalBrandFromNameTests
     [InlineData("devstral-small", "mistral")]
     [InlineData("GLM-4.7-Air-Q4_0", "z")]
     [InlineData("Nemotron-Super-49B", "nvidia")]
+    [InlineData("LFM2.5-24B-A2B-Q4_K_M", "liquid")]
+    [InlineData("Muse-Glimmer-30B", "meta")]
+    [InlineData("Inkling-2-Mini-26B-A3B", "inkling")]
+    [InlineData("DeepSeek-V4-Flash", "deepseek")]
+    [InlineData("Laguna-XS-33B", "poolside")]
     [InlineData("ggml-org/gemma-3-1b-it-qat-GGUF:Q4_0", "gemma")] // full server id
     [InlineData("mimo-v2.6-9B", null)]
     [InlineData("Llama-3.2-1B-Instruct", null)]
