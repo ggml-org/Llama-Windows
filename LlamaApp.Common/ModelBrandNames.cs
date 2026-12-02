@@ -30,6 +30,12 @@ public static class ModelBrandNames
         (new(@"\bministral|\bdevstral|\bmagistral|\bmistral", RegexOptions.IgnoreCase | RegexOptions.Compiled), "mistral"),
         (new(@"\bglm", RegexOptions.IgnoreCase | RegexOptions.Compiled), "z"),
         (new(@"\bnemotron|\bnvidia", RegexOptions.IgnoreCase | RegexOptions.Compiled), "nvidia"),
+        (new(@"\blaguna|\bpoolside", RegexOptions.IgnoreCase | RegexOptions.Compiled), "poolside"),
+        (new(@"\bdeepseek", RegexOptions.IgnoreCase | RegexOptions.Compiled), "deepseek"),
+        (new(@"\bclef|\bcloudflare", RegexOptions.IgnoreCase | RegexOptions.Compiled), "cloudflare"),
+        (new(@"\blfm|\bliquid", RegexOptions.IgnoreCase | RegexOptions.Compiled), "liquid"),
+        (new(@"\bmuse|\bmeta", RegexOptions.IgnoreCase | RegexOptions.Compiled), "meta"),
+        (new(@"\binkling", RegexOptions.IgnoreCase | RegexOptions.Compiled), "inkling"),
     ];
 
     /// <summary>
