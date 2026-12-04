@@ -62,27 +62,57 @@ public sealed class LlamaVersionTests
         Assert.Equal(expected, LlamaVersion.ParseInstalledBuild(line));
     }
 
-    // ---- IsPinnedOrNewer: the pinned runtime floor (b12765) ----
+    // ---- IsPinnedOrNewer: the pinned runtime floor ----
+    //
+    // Build numbers come from RuntimePinFixture.Build(offset), so the data
+    // follows every pin bump; expected outcomes stay fixed literals. Offsets
+    // mark the boundary — below the pin, the pin itself, newer — exercised in
+    // every version-line format the parser supports.
+
+    public static TheoryData<string> BelowThePinVersionLines => new()
+    {
+        $"llama-server (llama) b{RuntimePinFixture.Build(-1)} (abcdef)",
+        $"llama-server (llama) b{RuntimePinFixture.Build(-1)}",
+        $"version: {RuntimePinFixture.Build(-1)} (abcdef)",
+        $"version: 0.7.0-dev (build {RuntimePinFixture.Build(-1)}, commit 19ff817fb)",
+    };
+
+    public static TheoryData<string> ThePinnedBuildVersionLines => new()
+    {
+        $"llama-server (llama) b{RuntimePinFixture.Build(0)} (abcdef)",
+        $"llama-server (llama) b{RuntimePinFixture.Build(0)}",
+        $"version: {RuntimePinFixture.Build(0)} (abcdef)",
+        $"version: 0.7.0-dev (build {RuntimePinFixture.Build(0)}, commit 19ff817fb)",
+    };
+
+    public static TheoryData<string> NewerThanThePinVersionLines => new()
+    {
+        $"llama-server (llama) b{RuntimePinFixture.Build(1)} (abcdef)",
+        $"llama-server (llama) b{RuntimePinFixture.Build(2000)}",
+        $"version: {RuntimePinFixture.Build(1)} (abcdef)",
+        $"version: 0.8.0 (build {RuntimePinFixture.Build(5000)}, commit abcdef123)",
+    };
 
     [Theory]
-    [InlineData("llama-server (llama) b12764 (abcdef)")]
-    [InlineData("version: 0.7.0-dev (build 12764, commit 19ff817fb)")]
-    [InlineData("version: 6726 (abcdef)")]
+    [MemberData(nameof(BelowThePinVersionLines))]
     public void IsPinnedOrNewer_RejectsBuildsBelowThePin(string versionLine)
     {
         Assert.False(LlamaVersion.IsPinnedOrNewer(versionLine));
     }
 
     [Theory]
-    [InlineData("llama-server (llama) b12765 (abcdef)")]
-    [InlineData("version: 0.7.0-dev (build 12765, commit 19ff817fb)")]
-    [InlineData("version: 12765 (abcdef)")]
-    [InlineData("llama-server (llama) b12766")]
-    [InlineData("llama-server (llama) b12800 (abcdef)")]
-    public void IsPinnedOrNewer_AcceptsThePinAndNewer(string versionLine)
+    [MemberData(nameof(ThePinnedBuildVersionLines))]
+    public void IsPinnedOrNewer_AcceptsThePinnedBuild(string versionLine)
     {
-        // The pin is a floor, not a match: the pinned build and anything newer
-        // pass — a working newer engine is never downgraded.
+        Assert.True(LlamaVersion.IsPinnedOrNewer(versionLine));
+    }
+
+    [Theory]
+    [MemberData(nameof(NewerThanThePinVersionLines))]
+    public void IsPinnedOrNewer_AcceptsBuildsNewerThanThePin(string versionLine)
+    {
+        // The pin is a floor, not a match: anything newer passes — a working
+        // newer engine is never downgraded.
         Assert.True(LlamaVersion.IsPinnedOrNewer(versionLine));
     }
 
