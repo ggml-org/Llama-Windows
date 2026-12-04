@@ -445,8 +445,7 @@ namespace LlamaApp
         /// </summary>
         private void UpdateRuntimeCard()
         {
-            // The build tag ("b12765"), like the footer -- not the CLI's raw
-            // --version line.
+            // Show the installed build tag, as in the footer, not the raw --version line.
             var version = Llama.LlamaRunner.Tag;
             RuntimeDescriptionText.Text =
                 $"This LlamaApp release requires llama.cpp {Llama.LlamaVersion.LLAMA_VERSION} or newer. " +

@@ -352,34 +352,51 @@ public sealed class LlamaManagerArgumentsTests
         Assert.Contains("chatter line 24", message);
     }
 
-    // ----- External engine pin floor (b12765) ------------------------------
+    // ----- External engine pin floor --------------------------------------
+
+    // Build numbers come from RuntimePinFixture.Build(offset), so the data
+    // follows every pin bump; expected outcomes stay fixed literals. Offsets
+    // mark the boundary — below the pin, the pin itself, newer — exercised in
+    // every version-line format the parser supports.
+
+    public static TheoryData<string> AtOrAboveThePinVersionLines => new()
+    {
+        $"llama-server (llama) b{RuntimePinFixture.Build(0)} (abcdef)",
+        $"version: 0.7.0-dev (build {RuntimePinFixture.Build(0)}, commit 19ff817fb)",
+        $"llama-server (llama) b{RuntimePinFixture.Build(1)}",
+        $"llama-server (llama) b{RuntimePinFixture.Build(2000)} (abcdef)",
+        $"version: {RuntimePinFixture.Build(0)} (abcdef)",
+    };
 
     [Theory]
-    [InlineData("llama-server (llama) b12765 (abcdef)")]
-    [InlineData("version: 0.7.0-dev (build 12765, commit 19ff817fb)")]
-    [InlineData("llama-server (llama) b12766")]
-    [InlineData("llama-server (llama) b12800 (abcdef)")]
-    [InlineData("version: 12765 (abcdef)")]
+    [MemberData(nameof(AtOrAboveThePinVersionLines))]
     public void IsSupportedExternalEngine_AcceptsThePinnedBuildAndNewer(string versionLine)
     {
-        // The pinned runtime contract: b12765 launches as-is, and so does any
-        // newer build — the pin is a floor, never a downgrade.
+        // The pinned runtime contract: the pinned build launches as-is, and
+        // so does any newer build — the pin is a floor, never a downgrade.
         Assert.True(LlamaManager.IsSupportedExternalEngine(versionLine));
     }
 
+    public static TheoryData<string> BelowThePinVersionLines => new()
+    {
+        // Exact adjacent threshold: one build under the pin.
+        $"llama-server (llama) b{RuntimePinFixture.Build(-1)} (abcdef)",
+        $"version: 0.7.0-dev (build {RuntimePinFixture.Build(-1)}, commit 19ff817fb)",
+        // Independent historical old builds — fixed examples far below any pin.
+        "llama-server (llama) b11930 (abcdef)",
+        "version: 6726 (abcdef)",
+        "llama-server (llama) b9553 (build: 9553)",
+        // A bare "version: 0.8.0" parses as build 0 (below the pin) — an
+        // ambiguous engine is treated like an old one, never launched blindly.
+        "version: 0.8.0",
+    };
+
     [Theory]
-    [InlineData("llama-server (llama) b12764 (abcdef)")]
-    [InlineData("version: 0.7.0-dev (build 12764, commit 19ff817fb)")]
-    [InlineData("llama-server (llama) b11930 (abcdef)")]
-    [InlineData("version: 6726 (abcdef)")]
-    [InlineData("llama-server (llama) b9553 (build: 9553)")]
-    [InlineData("version: 0.8.0")]
+    [MemberData(nameof(BelowThePinVersionLines))]
     public void IsSupportedExternalEngine_RejectsBuildsBelowThePin(string versionLine)
     {
-        // One build below the pin is already rejected: this release requires
-        // the pinned runtime contract. A bare "version: 0.8.0" parses as
-        // build 0 (below the pin) — an ambiguous engine is treated like an old
-        // one, never launched blindly.
+        // One build below the pin is already rejected: the pinned runtime
+        // contract is the floor.
         Assert.False(LlamaManager.IsSupportedExternalEngine(versionLine));
     }
 
@@ -399,8 +416,9 @@ public sealed class LlamaManagerArgumentsTests
     // ----- Managed vs external binary preference ---------------------------
 
     // The version strings the selection rule classifies (see
-    // IsSupportedExternalEngine above): "b12800" is a supported
-    // external engine, "b12764" an unsupported one, null an unreadable one.
+    // IsSupportedExternalEngine above): a build at or above the pin is a
+    // supported external engine, one below the pin an unsupported one, null
+    // an unreadable one.
 
     [Fact]
     public void PreferManagedBinary_NewerExternalWinsOverOlderManaged()
@@ -411,7 +429,8 @@ public sealed class LlamaManagerArgumentsTests
         Assert.Equal(
             @"C:\external\llama.exe",
             LlamaManager.PreferManagedBinary(
-                @"C:\external\llama.exe", @"C:\managed\llama.exe", "llama-server (llama) b12800 (abcdef)"));
+                @"C:\external\llama.exe", @"C:\managed\llama.exe",
+                $"llama-server (llama) b{RuntimePinFixture.Build(2000)} (abcdef)"));
     }
 
     [Fact]
@@ -422,7 +441,8 @@ public sealed class LlamaManagerArgumentsTests
         Assert.Equal(
             @"C:\managed\llama.exe",
             LlamaManager.PreferManagedBinary(
-                @"C:\external\llama.exe", @"C:\managed\llama.exe", "llama-server (llama) b12764 (abcdef)"));
+                @"C:\external\llama.exe", @"C:\managed\llama.exe",
+                $"llama-server (llama) b{RuntimePinFixture.Build(-1)} (abcdef)"));
     }
 
     [Fact]
@@ -436,10 +456,16 @@ public sealed class LlamaManagerArgumentsTests
                 @"C:\external\llama.exe", @"C:\managed\llama.exe", null));
     }
 
+    public static TheoryData<string?> OldExternalVersionLines => new()
+    {
+        // Exact adjacent threshold: one build under the pin.
+        $"llama-server (llama) b{RuntimePinFixture.Build(-1)} (abcdef)",
+        "some unrecognizable banner",
+        null,
+    };
+
     [Theory]
-    [InlineData("llama-server (llama) b12764 (abcdef)")]
-    [InlineData("some unrecognizable banner")]
-    [InlineData(null)]
+    [MemberData(nameof(OldExternalVersionLines))]
     public void PreferManagedBinary_OldExternalAfterInstall_IsNotReselected(string? versionLine)
     {
         // The post-install case: an older/unreadable external hit earlier on
@@ -459,7 +485,9 @@ public sealed class LlamaManagerArgumentsTests
         // turns out unsupported).
         Assert.Equal(
             @"C:\external\llama.exe",
-            LlamaManager.PreferManagedBinary(@"C:\external\llama.exe", null, "llama-server (llama) b12764 (abcdef)"));
+            LlamaManager.PreferManagedBinary(
+                @"C:\external\llama.exe", null,
+                $"llama-server (llama) b{RuntimePinFixture.Build(-1)} (abcdef)"));
     }
 
     [Fact]
