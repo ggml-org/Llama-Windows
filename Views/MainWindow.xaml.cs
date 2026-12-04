@@ -9,6 +9,7 @@ using LlamaApp.Llama;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Windows.Graphics;
+using Windows.UI.ViewManagement;
 using WinRT.Interop;
 
 namespace LlamaApp.Views
@@ -200,6 +201,14 @@ namespace LlamaApp.Views
         /// <c>OnStateChanged</c>).
         /// </summary>
         private string? _lastBinaryPath;
+
+        // Runtime-update pulse state for the footer dot (see
+        // UpdateServerStatusUI): whether the ServerUpdatePulse storyboard is
+        // currently running (edge-trigger bookkeeping), and the Windows
+        // "Show animations in Windows" switch — off means reduced motion, so
+        // the update state renders as the static warm dot and never pulses.
+        private bool _serverUpdatePulseRunning;
+        private readonly UISettings _uiSettings = new();
 
         // Delete-confirmation context: the trash button's attached Flyout opens
         // automatically on click; LocalModelDelete_Click captures the row's model
@@ -2340,9 +2349,9 @@ namespace LlamaApp.Views
         /// <summary>
         /// Re-renders the footer's server-status dot and relaunch button from
         /// <see cref="LlamaManager.ServerStatus"/> (mapping rules live in
-        /// <see cref="ServerStatusPresentation"/> so they stay unit-testable).
-        /// Called on every <see cref="LlamaManager.StateChanged"/> and once at
-        /// startup.
+        /// <see cref="ServerStatusPresentation"/> so they stay unit-testable),
+        /// and drives the runtime-update pulse. Called on every
+        /// <see cref="LlamaManager.StateChanged"/> and once at startup.
         /// </summary>
         private void UpdateServerStatusUI()
         {
@@ -2351,6 +2360,34 @@ namespace LlamaApp.Views
                 LlamaManager.Shared.FailureMessage,
                 LlamaManager.Shared.BinaryPath is not null,
                 UserModelOverrides.Shared.SuspendedOption);
+
+            // The runtime-update pulse (the named ServerUpdatePulse storyboard
+            // on ServerStatusDot) is edge-triggered: StateChanged re-renders
+            // this many times during an update, and a Begin() per refresh would
+            // snap the storyboard back to its first frame every time. It stops
+            // the same edge-triggered way — on the first refresh after the
+            // update ends, which fires even while the flyout is hidden — so the
+            // animation never outlives the update it marks. With Windows
+            // animations disabled (reduced motion) the pulse never starts and
+            // the update state reads as the plain warm dot from d.Dot.
+            var shouldPulse = d.ShouldPulse && _uiSettings.AnimationsEnabled;
+            if (shouldPulse != _serverUpdatePulseRunning)
+            {
+                _serverUpdatePulseRunning = shouldPulse;
+                if (shouldPulse)
+                {
+                    ServerUpdatePulse.Begin();
+                }
+                else
+                {
+                    ServerUpdatePulse.Stop();
+                    // The pulse animates the dot's Opacity; stopping it
+                    // mid-cycle must leave the dot fully opaque for the states
+                    // that follow.
+                    ServerStatusDot.Opacity = 1;
+                }
+            }
+
             ServerStatusDot.Fill = new Microsoft.UI.Xaml.Media.SolidColorBrush(d.Dot);
             Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(ServerStatusDot, d.ToolTip);
             ServerRestartButton.Visibility = d.CanRelaunch

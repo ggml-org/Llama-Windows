@@ -265,9 +265,7 @@ namespace LlamaApp
             Common.Log.Info($"HF token: {(string.IsNullOrWhiteSpace(Settings.Current.HuggingFaceToken) ? "not set" : "configured")}");
             // Bring the server up in the background (see the ensure
             // description above). Fire-and-forget: a failure must never take
-            // the app down, so it is logged and swallowed. The llama.cpp
-            // runtime is pinned to Llama.LlamaVersion — the version status
-            // lives on the Settings card.
+            // the app down, so it is logged and swallowed.
             _ = Task.Run(async () =>
             {
                 try

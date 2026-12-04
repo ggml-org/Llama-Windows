@@ -52,6 +52,30 @@
 
     <Grid>
         <Grid.Resources>
+            <!-- Server-update pulse: a slow, gentle breathing of the footer
+                 status dot's opacity (full → 0.65 → full, ~0.9s per leg,
+                 sine-eased) while a llama.cpp runtime update is in flight.
+                 The floor is 0.65 so the dot never disappears, and
+                 AutoReverse keeps the motion seamless. The code-behind
+                 starts it with ServerUpdatePulse.Begin() and stops it with
+                 Stop() — which drops the animation and restores the dot's
+                 normal full opacity (nothing else ever animates Opacity on
+                 the dot). Declared as a named Storyboard here so the motion
+                 stays declarative and reusable across status re-renders. -->
+            <Storyboard x:Name="ServerUpdatePulse">
+                <DoubleAnimation Storyboard.TargetName="ServerStatusDot"
+                                 Storyboard.TargetProperty="Opacity"
+                                 From="1"
+                                 To="0.65"
+                                 Duration="0:0:0.9"
+                                 AutoReverse="True"
+                                 RepeatBehavior="Forever">
+                    <DoubleAnimation.EasingFunction>
+                        <SineEase EasingMode="EaseInOut" />
+                    </DoubleAnimation.EasingFunction>
+                </DoubleAnimation>
+            </Storyboard>
+
             <!-- Installed model row: icon (running badge on the tile), name,
                  quant chip + params·size in the subtitle line, play glyph or
                  progress ring. The row
@@ -1317,11 +1341,19 @@
 
         <!-- ============ Section 4: Version footer (compact) ============
              A single centered line: a server-status dot (green = running,
-             red = crashed, amber = starting, gray = stopped), the app's
-             version and the llama.cpp build ("0.14.1 · llama.cpp b11941"),
-             and a small relaunch button that appears only when
-             the server is down. Bold theme foreground so it reads as a clear
-             caption under the models list in either OS theme. -->
+             amber = starting / installing / updating llama.cpp or a preset
+             warning, red = crashed, gray = stopped or a failed install —
+             mapped in ServerStatusPresentation), the app's version and the
+             llama.cpp build ("0.14.1 · llama.cpp b11941"), and a small
+             relaunch button shown only when the server is down through no
+             transient cause (crashed or failed install). While a llama.cpp
+             runtime update is in flight the dot gently pulses
+             (ServerUpdatePulse in Grid.Resources). Every element is
+             vertically centered in the row — including the text captions,
+             which would otherwise sit at the top of their stretched slot
+             next to the centered dot. Bold theme foreground on the version
+             line so it reads as a clear caption under the models list in
+             either OS theme. -->
         <StackPanel Grid.Row="5"
                     Margin="16,8,16,10"
                     HorizontalAlignment="Center"
@@ -1335,6 +1367,7 @@
             <TextBlock x:Name="VersionText"
                        FontSize="11"
                        FontWeight="SemiBold"
+                       VerticalAlignment="Center"
                        Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
             <!-- Dev-build badge: shown only when the app runs unpackaged
                  (a local `dotnet publish`), never in the MSIX release, so a
@@ -1342,6 +1375,7 @@
             <TextBlock x:Name="DevBuildBadge"
                        Text="dev"
                        FontSize="11"
+                       VerticalAlignment="Center"
                        Visibility="Collapsed"
                        Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                        ToolTipService.ToolTip="Development build (unpackaged)" />
