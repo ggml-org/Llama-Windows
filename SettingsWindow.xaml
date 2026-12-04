@@ -481,7 +481,6 @@
                                 <RowDefinition Height="Auto" /> <!-- Custom serve arguments -->
                                 <RowDefinition Height="Auto" /> <!-- Model overrides -->
                                 <RowDefinition Height="Auto" /> <!-- Installation folder -->
-                                <RowDefinition Height="Auto" /> <!-- llama.cpp runtime -->
                             </Grid.RowDefinitions>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -976,45 +975,6 @@
                                                 Click="EmptyInstallFolder_Click"
                                                 ToolTipService.ToolTip="Remove only Llama's install files — the folder is shared with other apps; their files stay untouched. The binary is downloaded again on next launch" />
                                     </StackPanel>
-                                </StackPanel>
-                            </Border>
-
-                            <!-- llama.cpp runtime status: the fixed build this
-                                 release requires and the one currently installed. -->
-                            <Border Grid.Row="7"
-                                    Grid.ColumnSpan="2"
-                                    Padding="16,14"
-                                    CornerRadius="8"
-                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                    BorderThickness="1">
-                                <StackPanel Spacing="10">
-                                    <Grid ColumnSpacing="12">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0"
-                                                Width="36" Height="36"
-                                                CornerRadius="{ThemeResource ControlCornerRadius}"
-                                                Background="{StaticResource BrandAccentBrush}"
-                                                VerticalAlignment="Center">
-                                            <FontIcon Glyph="&#xE895;"
-                                                      FontSize="16"
-                                                      Foreground="White"
-                                                      HorizontalAlignment="Center"
-                                                      VerticalAlignment="Center" />
-                                        </Border>
-                                        <TextBlock Grid.Column="1"
-                                                   Text="llama.cpp Runtime"
-                                                   FontSize="14"
-                                                   FontWeight="SemiBold"
-                                                   VerticalAlignment="Center" />
-                                    </Grid>
-                                    <TextBlock x:Name="RuntimeDescriptionText"
-                                               FontSize="12"
-                                               Opacity="0.6"
-                                               TextWrapping="WrapWholeWords" />
                                 </StackPanel>
                             </Border>
                         </Grid>
