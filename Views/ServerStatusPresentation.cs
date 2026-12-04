@@ -4,17 +4,18 @@ namespace LlamaApp.Views
 {
     /// <summary>
     /// Pure mapping from the llama server's state to the footer's status
-    /// indicator — the dot color, its tooltip, and whether the relaunch
-    /// button is shown. Kept separate from <see cref="MainWindow"/> so the
-    /// rules are unit-testable (no XAML objects involved:
-    /// <see cref="Windows.UI.Color"/> is a plain struct).
+    /// indicator — the dot color, its tooltip, whether the dot gently pulses,
+    /// and whether the relaunch button is shown. Kept separate from
+    /// <see cref="MainWindow"/> so the rules are unit-testable (no XAML
+    /// objects involved: <see cref="Windows.UI.Color"/> is a plain struct).
     /// </summary>
     public static class ServerStatusPresentation
     {
-        /// <summary>The rendered footer status: dot color, dot tooltip, and
-        /// relaunch-button visibility.</summary>
+        /// <summary>The rendered footer status: dot color, dot tooltip,
+        /// relaunch-button visibility, and whether the dot gently pulses —
+        /// only an active in-place llama.cpp runtime update pulses.</summary>
         public readonly record struct Description(
-            Windows.UI.Color Dot, string ToolTip, bool CanRelaunch);
+            Windows.UI.Color Dot, string ToolTip, bool CanRelaunch, bool ShouldPulse);
 
         // GitHub-style palette; the red matches the delete flyout's #F85149.
         // The struct is initialized field-by-field rather than via
@@ -26,6 +27,11 @@ namespace LlamaApp.Views
             new() { A = 255, R = 0x3F, G = 0xB9, B = 0x50 };
         private static readonly Windows.UI.Color Amber =
             new() { A = 255, R = 0xD2, G = 0x99, B = 0x22 };
+        // Warm yellow-orange (#FFB020) for the in-place runtime-update pulse,
+        // deliberately distinct from Amber so it never reads as "starting" or
+        // "installing".
+        private static readonly Windows.UI.Color UpdateOrange =
+            new() { A = 255, R = 0xFF, G = 0xB0, B = 0x20 };
         private static readonly Windows.UI.Color Red =
             new() { A = 255, R = 0xF8, G = 0x51, B = 0x49 };
         private static readonly Windows.UI.Color Gray =
@@ -33,13 +39,24 @@ namespace LlamaApp.Views
 
         /// <summary>
         /// Maps <paramref name="status"/> (plus <paramref name="installState"/>
-        /// for the one case Stopped alone can't express — a failed first-run
-        /// install) to the footer rendering. The relaunch button shows only
-        /// when the server is down through no transient cause: crashed
-        /// (<see cref="LlamaManager.ServerState.Failed"/>) or a failed
+        /// for the two cases the server state alone can't express — an active
+        /// in-place llama.cpp runtime update, and a failed first-run install)
+        /// to the footer rendering.
+        /// <para>An active runtime update — <c>installState == Installing</c>
+        /// with <paramref name="runtimeAlreadyInstalled"/> — outranks every
+        /// server state: mid-update the snapshot is stale (still Failed from
+        /// the crash the update replaces, or still Running from the old
+        /// binary), and the update is what the user must see. It renders the
+        /// warm yellow-orange dot, gently pulses it
+        /// (<see cref="Description.ShouldPulse"/> — the only pulsing case),
+        /// keeps the "updating llama.cpp" tooltip with its warning suffix,
+        /// and hides the relaunch button.</para>
+        /// <para>Every other state keeps the steady dot. The relaunch button
+        /// shows only when the server is down through no transient cause:
+        /// crashed (<see cref="LlamaManager.ServerState.Failed"/>) or a failed
         /// install. It never shows during the startup
         /// Stopped → Starting → Running sequence, so it doesn't flash at
-        /// launch.
+        /// launch.</para>
         /// <para><paramref name="failureMessage"/> is
         /// <see cref="LlamaManager.FailureMessage"/> — the user-facing reason
         /// behind a Failed state. It was set by the manager but never read
@@ -67,40 +84,44 @@ namespace LlamaApp.Views
             var warning = suspendedPresetOption?.Trim();
             if (string.IsNullOrEmpty(warning)) warning = null;
             else if (warning.Length > 120) warning = warning[..120] + "…";
+            // An in-place runtime update outranks the server snapshot (see the
+            // summary): the snapshot stays stale until the update settles into
+            // its outcome, so the update — pulsing — is what shows.
+            if (installState == LlamaManager.InstallState.Installing && runtimeAlreadyInstalled)
+                return new(UpdateOrange, "llama server: updating llama.cpp…" + WarningSuffix(warning), false, true);
             return status switch
             {
                 LlamaManager.ServerState.Running =>
                     warning is null
-                        ? new(Green, "llama server: running", false)
+                        ? new(Green, "llama server: running", false, false)
                         : new(Amber,
                             $"llama server: running — model overrides are ignored because {warning} is not a known option in {UserModelOverrides.FileName}. Fix it in Settings → Llama; the server keeps running without a relaunch.",
-                            false),
+                            false, false),
                 LlamaManager.ServerState.Starting =>
-                    new(Amber, "llama server: starting…" + WarningSuffix(warning), false),
+                    new(Amber, "llama server: starting…" + WarningSuffix(warning), false, false),
                 LlamaManager.ServerState.Failed =>
                     new(Red,
                         (detail is null
                             ? "llama server: not running (crashed or failed to start) — use the relaunch button"
                             : $"llama server: not running — {detail} Use the relaunch button.")
                         + WarningSuffix(warning),
-                        true),
+                        true, false),
                 _ => installState switch
                 {
                     // First-run binary install: amber, and say what's happening —
                     // the download can be hundreds of MB and otherwise has no
-                    // progress indication anywhere in the app.
-                    LlamaManager.InstallState.Installing when runtimeAlreadyInstalled =>
-                        new(Amber, "llama server: updating llama.cpp…" + WarningSuffix(warning), false),
+                    // progress indication anywhere in the app. Steady dot: a
+                    // fresh install is not an update.
                     LlamaManager.InstallState.Installing =>
-                        new(Amber, "llama server: installing llama.cpp — the first run can take a few minutes…" + WarningSuffix(warning), false),
+                        new(Amber, "llama server: installing llama.cpp — the first run can take a few minutes…" + WarningSuffix(warning), false, false),
                     LlamaManager.InstallState.Failed =>
                         new(Gray,
                             (detail is null
                                 ? "llama server: stopped (install failed) — use the relaunch button"
                                 : $"llama server: stopped — install failed: {detail} Use the relaunch button.")
                             + WarningSuffix(warning),
-                            true),
-                    _ => new(Gray, "llama server: stopped" + WarningSuffix(warning), false),
+                            true, false),
+                    _ => new(Gray, "llama server: stopped" + WarningSuffix(warning), false, false),
                 },
             };
         }

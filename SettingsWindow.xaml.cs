@@ -48,7 +48,6 @@ namespace LlamaApp
             Configure();
             SizeAndCenterOnScreen();
             LoadCurrent();
-            UpdateRuntimeCard();
             _overrideStatusNormalBrush = OverrideStatusText.Foreground;
 
             // Extend Mica/content into the titlebar area and register our
@@ -434,22 +433,6 @@ namespace LlamaApp
             OverrideStatusText.Foreground = error
                 ? OverrideStatusErrorBrush
                 : _overrideStatusNormalBrush ?? OverrideStatusText.Foreground;
-        }
-
-        // ---- llama.cpp runtime card ----
-
-        /// <summary>
-        /// Refreshes the runtime card's description line: the llama.cpp build
-        /// this release requires and the installed one (from the resolved
-        /// binary). Harmless with no binary yet — the card says "unknown".
-        /// </summary>
-        private void UpdateRuntimeCard()
-        {
-            // Show the installed build tag, as in the footer, not the raw --version line.
-            var version = Llama.LlamaRunner.Tag;
-            RuntimeDescriptionText.Text =
-                $"This LlamaApp release requires llama.cpp {Llama.LlamaVersion.LLAMA_VERSION} or newer. " +
-                $"Installed: {(version is null ? "unknown" : version)}.";
         }
 
         private async void EmptyInstallFolder_Click(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)

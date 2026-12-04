@@ -1212,9 +1212,15 @@ public sealed class LlamaManager
     /// <summary>
     /// (Re)installs the app-managed binary by downloading and executing
     /// <see cref="InstallScriptUrl"/>. Also, the retry entry point.
+    /// Cancellation (or an install budget expiring, which surfaces the same
+    /// way) abandons the attempt as if it never ran: the pre-install
+    /// <see cref="State"/> is restored — leaving <see cref="InstallState.Installing"/>
+    /// behind would strand the UI's update indicator — and the
+    /// <see cref="OperationCanceledException"/> still reaches the caller.
     /// </summary>
     public async Task<bool> InstallAsync(CancellationToken cancel = default)
     {
+        var priorState = State;
         State = InstallState.Installing;
         try
         {
@@ -1250,6 +1256,13 @@ public sealed class LlamaManager
         }
         catch (OperationCanceledException)
         {
+            // A cancelled attempt never happened: restore exactly the state it
+            // interrupted (a cancelled retry keeps its earlier Failed record)
+            // — the setter raises StateChanged for the transition out of
+            // Installing. A throwing handler must not replace the cancellation
+            // the caller is owed (same rule as RaiseOverridesStateChanged).
+            try { State = priorState; }
+            catch (Exception ex) { Log.Warn(ex, "StateChanged handler threw"); }
             throw;
         }
         catch (Exception ex)
