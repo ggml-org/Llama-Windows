@@ -191,33 +191,6 @@ public sealed class SettingsStorageIsolationTests
         scope.AssertRealUserPathsUnchanged();
     }
 
-<<<<<<< HEAD
-=======
-    [Fact]
-    public void Load_MigratesLegacyServeArguments_OnlyToIsolatedOverridesFile()
-    {
-        using var scope = IsolatedSettingsScope.EnterWithMigrationTarget();
-        var modelId = "org/repo-Q4_K_M.gguf";
-        var settingsPath = Path.Combine(scope.AppDataDir, "settings.json");
-        var legacyJson = JsonSerializer.Serialize(new
-        {
-            ModelServeArguments = new Dictionary<string, string> { [modelId] = "--jinja" },
-        });
-        File.WriteAllText(settingsPath, legacyJson);
-        Settings.ResetCurrentForTests();
-
-        _ = Settings.Current;
-
-        Assert.NotNull(scope.MigrationOverridesPath);
-        Assert.True(File.Exists(scope.MigrationOverridesPath));
-        var ini = File.ReadAllText(scope.MigrationOverridesPath);
-        Assert.Contains("jinja", ini, StringComparison.Ordinal);
-        scope.AssertRootIsIsolated();
-        scope.AssertLoggingUsedScopedDirectory();
-        scope.AssertRealUserPathsUnchanged();
-    }
-
->>>>>>> 0458d52 (Nest settings test scopes under assembly root; move test env to TestSupport)
     private static Settings? GetSettingsCurrentField()
     {
         var field = typeof(Settings).GetField(
