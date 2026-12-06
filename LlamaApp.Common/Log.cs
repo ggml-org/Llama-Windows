@@ -62,13 +62,43 @@ public static class Log
     /// on the first write so a forgotten <see cref="Initialize"/> never drops
     /// early logs.
     /// </summary>
+    /// <summary>Reopens the log under the current <see cref="AppData.Root"/> (tests).</summary>
+    internal static void RelocateToAppDataRootForTests()
+    {
+        lock (Gate)
+        {
+            Try(() => _writer?.Dispose());
+            _writer = null;
+            _currentPath = null;
+            _currentDate = null;
+            _logDir = Path.Combine(AppData.Root, "logs");
+            Try(() => Directory.CreateDirectory(_logDir));
+            _initialized = true;
+        }
+    }
+
+    /// <summary>Drops cached log state so the next write picks a fresh directory.</summary>
+    internal static void ResetDirectoryForTests()
+    {
+        lock (Gate)
+        {
+            Try(() => _writer?.Dispose());
+            _writer = null;
+            _currentPath = null;
+            _currentDate = null;
+            _logDir = null;
+            _initialized = false;
+        }
+    }
+
     public static void Initialize(LogLevel? level = null, bool enableConsole = true)
     {
         lock (Gate)
         {
             if (level is { } l) Level = l;
 
-            _logDir = Path.Combine(AppData.Root, "logs");
+            if (_logDir is null)
+                _logDir = Path.Combine(AppData.Root, "logs");
             Try(() => Directory.CreateDirectory(_logDir));
 
             if (enableConsole && _consoleWriter is null)

@@ -3,40 +3,71 @@ using Xunit;
 
 namespace LlamaApp.Tests;
 
-internal sealed class RealFolderSnapshot
+/// <summary>Serializes tests that swap the process-wide <see cref="AppData"/> override.</summary>
+public sealed class SettingsStorageIsolationGate;
+
+[CollectionDefinition(nameof(SettingsStorageIsolationCollection), DisableParallelization = true)]
+public sealed class SettingsStorageIsolationCollection : ICollectionFixture<SettingsStorageIsolationGate>;
+
+internal sealed class RealUserDataSnapshot
 {
-    private readonly bool _existed;
+    private readonly bool _appDataExisted;
+    private readonly bool _llamaExisted;
     private readonly Dictionary<string, DateTime> _writeUtc;
 
-    private RealFolderSnapshot(bool existed, Dictionary<string, DateTime> writeUtc)
+    private RealUserDataSnapshot(
+        bool appDataExisted,
+        bool llamaExisted,
+        Dictionary<string, DateTime> writeUtc)
     {
-        _existed = existed;
+        _appDataExisted = appDataExisted;
+        _llamaExisted = llamaExisted;
         _writeUtc = writeUtc;
     }
 
-    public static RealFolderSnapshot Capture(string dir)
+    public static RealUserDataSnapshot Capture(string appDataDir, string llamaDir)
     {
-        if (!Directory.Exists(dir))
-            return new RealFolderSnapshot(false, new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase));
-
         var map = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
-            map[file] = File.GetLastWriteTimeUtc(file);
-        return new RealFolderSnapshot(true, map);
+        TrackTree(appDataDir, map, excludeLogsDirectory: true);
+        TrackTree(llamaDir, map, excludeLogsDirectory: false);
+        return new RealUserDataSnapshot(
+            Directory.Exists(appDataDir),
+            Directory.Exists(llamaDir),
+            map);
     }
 
-    public void AssertUnchanged(string dir)
+    private static void TrackTree(
+        string dir,
+        Dictionary<string, DateTime> map,
+        bool excludeLogsDirectory)
     {
-        if (!_existed)
-        {
-            Assert.False(Directory.Exists(dir));
-            return;
-        }
-
-        Assert.True(Directory.Exists(dir));
-        var now = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        if (!Directory.Exists(dir)) return;
         foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
-            now[file] = File.GetLastWriteTimeUtc(file);
+        {
+            if (excludeLogsDirectory && IsUnderSubdir(file, dir, "logs")) continue;
+            map[file] = File.GetLastWriteTimeUtc(file);
+        }
+    }
+
+    private static bool IsUnderSubdir(string file, string root, string subdirName)
+    {
+        var sub = Path.Combine(root, subdirName);
+        return file.StartsWith(sub + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+               || file.StartsWith(sub + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public void AssertUnchanged(string appDataDir, string llamaDir)
+    {
+        if (!_appDataExisted)
+            Assert.False(Directory.Exists(appDataDir));
+        if (!_llamaExisted)
+            Assert.False(Directory.Exists(llamaDir));
+
+        var now = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        if (Directory.Exists(appDataDir))
+            TrackTree(appDataDir, now, excludeLogsDirectory: true);
+        if (Directory.Exists(llamaDir))
+            TrackTree(llamaDir, now, excludeLogsDirectory: false);
 
         Assert.Equal(
             _writeUtc.Keys.OrderBy(static x => x, StringComparer.OrdinalIgnoreCase).ToArray(),
@@ -48,41 +79,56 @@ internal sealed class RealFolderSnapshot
 
 internal sealed class IsolatedSettingsScope : IDisposable
 {
-    private readonly RealFolderSnapshot _realAppDataSnapshot;
-    private readonly RealFolderSnapshot _realLlamaSnapshot;
+    private readonly RealUserDataSnapshot _realSnapshot;
     private readonly string _realAppDataDir;
     private readonly string _realLlamaDir;
+    private readonly long _scopedLogLengthBefore;
 
     public string AppDataDir { get; }
 
     public IsolatedSettingsScope()
     {
+        TestAppDataEnvironment.EnsureInitialized();
         _realAppDataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Llama");
         _realLlamaDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".llama");
-        _realAppDataSnapshot = RealFolderSnapshot.Capture(_realAppDataDir);
-        _realLlamaSnapshot = RealFolderSnapshot.Capture(_realLlamaDir);
+        _realSnapshot = RealUserDataSnapshot.Capture(_realAppDataDir, _realLlamaDir);
 
-        AppDataDir = Path.Combine(Path.GetTempPath(), "llama-settings-" + Guid.NewGuid().ToString("N"));
+        AppDataDir = Path.Combine(
+            Path.GetTempPath(),
+            "llama-settings-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(AppDataDir);
         AppData.SetRootOverrideForTests(AppDataDir);
         Settings.ResetCurrentForTests();
+
+        var scopedLog = TodayLogPath(Log.LogDirectory);
+        _scopedLogLengthBefore = File.Exists(scopedLog) ? new FileInfo(scopedLog).Length : 0;
     }
 
     public void AssertRootIsIsolated()
     {
         Assert.Equal(AppDataDir, AppData.Root);
         Assert.Equal(Path.Combine(AppDataDir, "settings.json"), Path.Combine(AppData.Root, "settings.json"));
+        Assert.StartsWith(TestAppDataEnvironment.AssemblyRoot!, AppDataDir, StringComparison.OrdinalIgnoreCase);
     }
 
-    public void AssertRealUserPathsUnchanged()
+    public void AssertRealUserPathsUnchanged() =>
+        _realSnapshot.AssertUnchanged(_realAppDataDir, _realLlamaDir);
+
+    public void AssertLoggingUsedScopedDirectory()
     {
-        _realAppDataSnapshot.AssertUnchanged(_realAppDataDir);
-        _realLlamaSnapshot.AssertUnchanged(_realLlamaDir);
+        Log.Info("settings storage isolation probe");
+        var scopedLog = TodayLogPath(Log.LogDirectory);
+        Assert.StartsWith(AppDataDir, Log.LogDirectory, StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(scopedLog));
+        Assert.True(new FileInfo(scopedLog).Length > _scopedLogLengthBefore);
     }
+
+    private static string TodayLogPath(string logDir)
+        => Path.Combine(logDir, $"Llama-{DateTime.Now:yyyyMMdd}.log");
 
     public void Dispose()
     {
@@ -95,6 +141,7 @@ internal sealed class IsolatedSettingsScope : IDisposable
     }
 }
 
+[Collection(nameof(SettingsStorageIsolationCollection))]
 public sealed class SettingsStorageIsolationTests
 {
     [Fact]
@@ -109,6 +156,7 @@ public sealed class SettingsStorageIsolationTests
         Assert.Same(singletonBefore, GetSettingsCurrentField());
         Assert.Equal(12_345, instance.ServerPort);
         scope.AssertRootIsIsolated();
+        scope.AssertLoggingUsedScopedDirectory();
         scope.AssertRealUserPathsUnchanged();
     }
 
@@ -125,6 +173,7 @@ public sealed class SettingsStorageIsolationTests
         Assert.Equal(7711, loaded.ServerPort);
         Assert.True(loaded.AutoRestartServer);
         scope.AssertRootIsIsolated();
+        scope.AssertLoggingUsedScopedDirectory();
         scope.AssertRealUserPathsUnchanged();
     }
 
@@ -137,6 +186,7 @@ public sealed class SettingsStorageIsolationTests
 
         Assert.True(File.Exists(Path.Combine(scope.AppDataDir, "settings.json")));
         scope.AssertRootIsIsolated();
+        scope.AssertLoggingUsedScopedDirectory();
         scope.AssertRealUserPathsUnchanged();
     }
 
