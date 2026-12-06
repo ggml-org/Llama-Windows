@@ -293,14 +293,7 @@ public sealed class LlamaManagerAutoRestartTests : IDisposable
     [Fact]
     public void ApplyPolledStatus_WhenRunningToFailed_WithExitedSpawnHandle_InvokesAutoRestart()
     {
-        using var exited = Process.Start(new ProcessStartInfo
-        {
-            FileName = "sleep",
-            Arguments = "0",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        })!;
-        exited.WaitForExit();
+        using var exited = TestProcessHelpers.StartExitedChild();
         Assert.True(exited.HasExited);
 
         var mgr = NewManager();

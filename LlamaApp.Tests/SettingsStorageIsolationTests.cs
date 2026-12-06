@@ -78,10 +78,16 @@ public sealed class SettingsStorageIsolationTests(SettingsTestIsolation isolatio
     [Fact]
     public void NewSettings_DoesNotTouchCurrentSingletonOrRealAppData()
     {
-        _ = new Settings { ServerPort = 12_345 };
+        Settings.ResetCurrentForTests();
+        var singletonBefore = GetSettingsCurrentField();
 
-        Assert.Null(GetSettingsCurrentField());
+        var instance = new Settings { ServerPort = 12_345 };
+
+        Assert.Same(singletonBefore, GetSettingsCurrentField());
+        Assert.Equal(12_345, instance.ServerPort);
+        Assert.False(File.Exists(Path.Combine(_isolation.AppDataDir, "settings.json")));
         _isolation.AssertRealAppDataUntouched();
+        _isolation.AssertRealLlamaUntouched();
     }
 
     [Fact]
