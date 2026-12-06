@@ -1,4 +1,3 @@
-using System.Text.Json;
 using LlamaApp.Common;
 using Xunit;
 
@@ -56,9 +55,7 @@ internal sealed class IsolatedSettingsScope : IDisposable
 
     public string AppDataDir { get; }
 
-    public string? MigrationOverridesPath { get; }
-
-    private IsolatedSettingsScope(bool enableMigrationTarget)
+    public IsolatedSettingsScope()
     {
         _realAppDataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -73,25 +70,12 @@ internal sealed class IsolatedSettingsScope : IDisposable
         Directory.CreateDirectory(AppDataDir);
         AppData.SetRootOverrideForTests(AppDataDir);
         Settings.ResetCurrentForTests();
-
-        if (enableMigrationTarget)
-        {
-            var llamaDir = Path.Combine(AppDataDir, ".llama");
-            Directory.CreateDirectory(llamaDir);
-            MigrationOverridesPath = Path.Combine(llamaDir, Llama.UserModelOverrides.FileName);
-            Settings.MigrationOverridesTargetForTests = new Llama.UserModelOverrides(MigrationOverridesPath);
-        }
     }
-
-    public static IsolatedSettingsScope Enter() => new(enableMigrationTarget: false);
-
-    public static IsolatedSettingsScope EnterWithMigrationTarget() => new(enableMigrationTarget: true);
 
     public void AssertRootIsIsolated()
     {
         Assert.Equal(AppDataDir, AppData.Root);
-        var expectedSettings = Path.Combine(AppDataDir, "settings.json");
-        Assert.Equal(expectedSettings, Path.Combine(AppData.Root, "settings.json"));
+        Assert.Equal(Path.Combine(AppDataDir, "settings.json"), Path.Combine(AppData.Root, "settings.json"));
     }
 
     public void AssertRealUserPathsUnchanged()
@@ -102,7 +86,6 @@ internal sealed class IsolatedSettingsScope : IDisposable
 
     public void Dispose()
     {
-        Settings.MigrationOverridesTargetForTests = null;
         AppData.SetRootOverrideForTests(null);
         Settings.ResetCurrentForTests();
         try { Directory.Delete(AppDataDir, recursive: true); }
@@ -117,7 +100,7 @@ public sealed class SettingsStorageIsolationTests
     [Fact]
     public void NewSettings_DoesNotLoadSingletonOrTouchRealUserPaths()
     {
-        using var scope = IsolatedSettingsScope.Enter();
+        using var scope = new IsolatedSettingsScope();
         Settings.ResetCurrentForTests();
         var singletonBefore = GetSettingsCurrentField();
 
@@ -132,7 +115,7 @@ public sealed class SettingsStorageIsolationTests
     [Fact]
     public void Current_LoadsFromIsolatedAppDataRoot()
     {
-        using var scope = IsolatedSettingsScope.Enter();
+        using var scope = new IsolatedSettingsScope();
         var settingsPath = Path.Combine(scope.AppDataDir, "settings.json");
         File.WriteAllText(settingsPath, """{"ServerPort":7711,"AutoRestartServer":true}""");
         Settings.ResetCurrentForTests();
@@ -148,7 +131,7 @@ public sealed class SettingsStorageIsolationTests
     [Fact]
     public void Save_WritesOnlyUnderIsolatedAppDataRoot()
     {
-        using var scope = IsolatedSettingsScope.Enter();
+        using var scope = new IsolatedSettingsScope();
         var s = new Settings { ServerPort = 8811 };
         Assert.True(s.Save());
 
