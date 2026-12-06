@@ -620,6 +620,24 @@ public sealed class LlamaManager
     private readonly List<DateTime> _unexpectedExits = new();
     private CancellationTokenSource? _autoRestartCts;
 
+    /// <summary>Tests substitute an immediate delay (Linux agent has no server).</summary>
+    internal Func<TimeSpan, CancellationToken, Task>? AutoRestartTestDelayAsync { get; set; }
+
+    /// <summary>Tests substitute a fake start attempt.</summary>
+    internal Func<CancellationToken, Task<bool>>? AutoRestartTestStartServerAsync { get; set; }
+
+    /// <summary>Tests simulate Stop racing in after an exit is recorded.</summary>
+    internal bool TestDeliberateStopAfterRecording { get; set; }
+
+    /// <summary>Tests force <see cref="RetireServerIdentity"/> to reject in <see cref="ApplyPolledStatus"/>.</summary>
+    internal bool TestBumpIdentityRevisionBeforeRetire { get; set; }
+
+    /// <summary>Tests force <see cref="AdoptRunningServerFromEvidence"/> to decline.</summary>
+    internal bool TestForceAdoptRunningServerFailure { get; set; }
+
+    /// <summary>Tests flip restart intent between the two pre-start abort checks.</summary>
+    internal Action? AutoRestartTestAfterFirstAbortCheck { get; set; }
+
     private const string AutoRestartingMessage =
         "The llama server stopped responding. Restarting it automatically.";
 
@@ -2109,6 +2127,8 @@ public sealed class LlamaManager
     /// </summary>
     internal bool AdoptRunningServerFromEvidence(long? expectedRevision = null, int? managedPid = null)
     {
+        if (TestForceAdoptRunningServerFailure) return false;
+
         bool droppedPins;
         lock (_tailGate)
         {
@@ -3020,15 +3040,21 @@ public sealed class LlamaManager
             }
         }
 
-        if (derived == ServerState.Failed && PollFailureRetiresIdentity(processAlive) &&
-            !RetireServerIdentity(identityRevision))
-            return;
+        if (derived == ServerState.Failed && PollFailureRetiresIdentity(processAlive))
+        {
+            if (TestBumpIdentityRevisionBeforeRetire)
+            {
+                lock (_tailGate)
+                    _serverIdentityRevision++;
+            }
+
+            if (!RetireServerIdentity(identityRevision))
+                return;
+        }
 
         if (derived == observed) return;
 
-        if (derived == ServerState.Failed
-            && observed == ServerState.Running
-            && PollFailureRetiresIdentity(processAlive)
+        if (AutoRestartHandling.ShouldInvokeAutoRestartOnPollFailure(derived, observed, processAlive)
             && HandleUnexpectedExit(requireOwnership: true))
             return;
 
@@ -3082,54 +3108,74 @@ public sealed class LlamaManager
 
     private bool HandleUnexpectedExit(bool requireOwnership)
     {
-        if (!AutoRestartMaySchedule(_deliberateStop, _autoRestartEnabled, requireOwnership, OwnsManagedServer()))
+        var now = DateTime.UtcNow;
+        IReadOnlyList<DateTime> earlier;
+        lock (_autoRestartLock)
+            earlier = _unexpectedExits.ToArray();
+
+        var deliberateAfter = _deliberateStop || TestDeliberateStopAfterRecording;
+        var plan = AutoRestartHandling.PlanUnexpectedExit(
+            _deliberateStop,
+            deliberateAfter,
+            _autoRestartEnabled,
+            requireOwnership,
+            OwnsManagedServer(),
+            earlier,
+            now);
+
+        if (plan.Outcome == AutoRestartHandling.UnexpectedExitOutcome.NotEligible)
             return false;
 
-        var now = DateTime.UtcNow;
-        ServerRestartPolicy.Decision decision;
         lock (_autoRestartLock)
         {
-            decision = ServerRestartPolicy.Decide(
-                enabled: true, ServerExitKind.Unexpected, _unexpectedExits, now);
             _unexpectedExits.Add(now);
             _unexpectedExits.RemoveAll(at => at > now || now - at >= ServerRestartPolicy.Window);
         }
 
-        if (_deliberateStop)
+        return ApplyUnexpectedExitPlan(plan, now);
+    }
+
+    internal bool ApplyUnexpectedExitPlan(AutoRestartHandling.UnexpectedExitPlan plan, DateTime recordedAt)
+    {
+        switch (plan.Outcome)
         {
-            lock (_autoRestartLock)
-            {
-                var recorded = _unexpectedExits.LastIndexOf(now);
-                if (recorded >= 0) _unexpectedExits.RemoveAt(recorded);
-            }
-            CancelScheduledAutoRestart();
-            return true;
+            case AutoRestartHandling.UnexpectedExitOutcome.CancelledAfterRecord:
+                lock (_autoRestartLock)
+                {
+                    var recorded = _unexpectedExits.LastIndexOf(recordedAt);
+                    if (recorded >= 0) _unexpectedExits.RemoveAt(recorded);
+                }
+                CancelScheduledAutoRestart();
+                return true;
+
+            case AutoRestartHandling.UnexpectedExitOutcome.IgnoredNotRestarting:
+                _autoRestartPending = false;
+                return false;
+
+            case AutoRestartHandling.UnexpectedExitOutcome.Exhausted:
+                _autoRestartPending = false;
+                Log.Warn(
+                    $"not auto-restarting: {plan.Decision.FailuresInWindow} unexpected exits " +
+                    $"within {ServerRestartPolicy.Window.TotalMinutes:0} minutes; leaving the server Failed");
+                FailureMessage = AutoRestartPausedMessage;
+                if (ServerStatus != ServerState.Failed)
+                    ServerStatus = ServerState.Failed;
+                return true;
+
+            case AutoRestartHandling.UnexpectedExitOutcome.Scheduled:
+                Log.Info(
+                    $"llama server exited unexpectedly; auto-restart in {plan.Decision.Delay.TotalSeconds:0.#}s " +
+                    $"(attempt {plan.Decision.FailuresInWindow} of {ServerRestartPolicy.MaxRestarts})");
+                var token = ArmAutoRestart();
+                FailureMessage = AutoRestartingMessage;
+                if (ServerStatus != ServerState.Failed)
+                    ServerStatus = ServerState.Failed;
+                _ = Task.Run(() => AutoRestartAfterDelayAsync(plan.Decision.Delay, plan.Decision.FailuresInWindow, token));
+                return true;
+
+            default:
+                throw new InvalidOperationException($"Unhandled auto-restart plan outcome: {plan.Outcome}");
         }
-
-        if (!decision.ShouldRestart)
-        {
-            _autoRestartPending = false;
-            if (!decision.Exhausted) return false;
-
-            Log.Warn(
-                $"not auto-restarting: {decision.FailuresInWindow} unexpected exits " +
-                $"within {ServerRestartPolicy.Window.TotalMinutes:0} minutes; leaving the server Failed");
-            FailureMessage = AutoRestartPausedMessage;
-            if (ServerStatus != ServerState.Failed)
-                ServerStatus = ServerState.Failed;
-            return true;
-        }
-
-        Log.Info(
-            $"llama server exited unexpectedly; auto-restart in {decision.Delay.TotalSeconds:0.#}s " +
-            $"(attempt {decision.FailuresInWindow} of {ServerRestartPolicy.MaxRestarts})");
-        var token = ArmAutoRestart();
-        FailureMessage = AutoRestartingMessage;
-        if (ServerStatus != ServerState.Failed)
-            ServerStatus = ServerState.Failed;
-
-        _ = Task.Run(() => AutoRestartAfterDelayAsync(decision.Delay, decision.FailuresInWindow, token));
-        return true;
     }
 
     private bool OwnsManagedServer()
@@ -3160,17 +3206,19 @@ public sealed class LlamaManager
         }
     }
 
-    private async Task AutoRestartAfterDelayAsync(TimeSpan delay, int attempt, CancellationToken token)
+    internal async Task AutoRestartAfterDelayAsync(TimeSpan delay, int attempt, CancellationToken token)
     {
         try
         {
-            await Task.Delay(delay, token);
+            await AutoRestartDelayAsync(delay, token);
             if (token.IsCancellationRequested) return;
-            if (_deliberateStop || !_autoRestartEnabled)
+            if (AutoRestartHandling.ShouldAbortDelayedRestartBeforeStart(_deliberateStop, _autoRestartEnabled))
             {
                 _autoRestartPending = false;
                 return;
             }
+
+            AutoRestartTestAfterFirstAbortCheck?.Invoke();
 
             Log.Info(
                 $"auto-restarting the llama server after an unexpected exit " +
@@ -3179,20 +3227,19 @@ public sealed class LlamaManager
             await _ensureGate.WaitAsync(CancellationToken.None);
             try
             {
-                if (_deliberateStop || !_autoRestartEnabled)
+                if (AutoRestartHandling.ShouldAbortDelayedRestartBeforeStart(_deliberateStop, _autoRestartEnabled))
                 {
                     _autoRestartPending = false;
                     return;
                 }
-                if (ServerStatus is ServerState.Running or ServerState.Starting or ServerState.Stopped)
+                if (AutoRestartHandling.ShouldSkipDelayedRestartBecauseServerMoved(ServerStatus))
                 {
                     _autoRestartPending = false;
                     return;
                 }
 
-                var started = await StartServerCoreAsync(
-                    allowPresetRecovery: true, ownsEnsureGate: true, cancelPendingAutoRestart: false, CancellationToken.None);
-                if (started || ServerStatus is ServerState.Running or ServerState.Starting)
+                var started = await AutoRestartStartServerAsync(CancellationToken.None);
+                if (AutoRestartHandling.ShouldClearPendingAfterStartAttempt(started, ServerStatus))
                 {
                     _autoRestartPending = false;
                     return;
@@ -3211,6 +3258,20 @@ public sealed class LlamaManager
             Log.Warn(ex, "auto-restart failed");
         }
     }
+
+    internal static Task DefaultAutoRestartDelayAsync(TimeSpan delay, CancellationToken token)
+        => Task.Delay(delay, token);
+
+    private Task AutoRestartDelayAsync(TimeSpan delay, CancellationToken token)
+        => AutoRestartTestDelayAsync?.Invoke(delay, token) ?? DefaultAutoRestartDelayAsync(delay, token);
+
+    private Task<bool> AutoRestartStartServerAsync(CancellationToken cancel)
+        => AutoRestartTestStartServerAsync?.Invoke(cancel)
+           ?? StartServerCoreAsync(
+               allowPresetRecovery: true,
+               ownsEnsureGate: true,
+               cancelPendingAutoRestart: false,
+               cancel);
 
     /// <summary>
     /// What a failing poll — a failed <c>GET /models</c> fetch confirmed by a
