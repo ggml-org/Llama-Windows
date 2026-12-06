@@ -8,12 +8,16 @@ namespace LlamaApp.Llama;
 /// pin comparison shares. The app installs exactly <see cref="LLAMA_VERSION"/>
 /// and only launches binaries at that build or newer — a newer user-managed
 /// engine is fine, an older or unreadable one is not.
+///
+/// <para>Builds before b13004 lack the <c>qwen4</c> pre-tokenizer; loading Qwen4
+/// GGUFs on those runtimes fails with
+/// <c>unknown pre-tokenizer type: 'qwen4'</c>.</para>
 /// </summary>
 public static class LlamaVersion
 {
     /// <summary>The exact <c>LLAMA_VERSION</c> value install.ps1 selects from
     /// its install bucket. Const fields are implicitly static in C#.</summary>
-    public const string LLAMA_VERSION = "b12970";
+    public const string LLAMA_VERSION = "b13004";
 
     /// <summary>Numeric build floor derived once from <see cref="LLAMA_VERSION"/>.</summary>
     private static readonly uint PinnedBuild = ParseInstalledBuild(LLAMA_VERSION)

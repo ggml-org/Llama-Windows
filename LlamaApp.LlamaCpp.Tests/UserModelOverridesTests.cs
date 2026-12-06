@@ -1199,6 +1199,33 @@ public sealed class UserModelOverridesTests : IDisposable
     }
 
     [Fact]
+    public void Qwen4MoeOverrides_MergeIntoRenderedPreset()
+    {
+        const string id = "org/Qwen4-235B-A22B-GGUF:Q4_K_M";
+        var rendered = LlamaManager.RenderModelsPresetIni(
+            new Dictionary<string, int> { [id] = 131072 },
+            new Dictionary<string, string>(),
+            null);
+
+        WriteUserFile($"""
+            [{id}]
+            ctx-size = 262144
+            parallel = 6
+            kv-unified = true
+            n-cpu-moe = 26
+            override-tensor = per_layer_token_embd.weight=CPU
+            """);
+
+        var written = NewOverrides().ReloadAndApply(rendered);
+
+        Assert.Contains("ctx-size = 262144\n", written);
+        Assert.Contains("parallel = 6\n", written);
+        Assert.Contains("kv-unified = true\n", written);
+        Assert.Contains("n-cpu-moe = 26\n", written);
+        Assert.Contains("override-tensor = per_layer_token_embd.weight=CPU\n", written);
+    }
+
+    [Fact]
     public void RenderedPreset_WithoutUserFile_IsWrittenByteForByte()
     {
         var rendered = LlamaManager.RenderModelsPresetIni(
