@@ -3002,7 +3002,7 @@ public sealed class LlamaManager
         var observed = ServerStatus;
         if (ServerStatus != observed) return;
 
-        if (_deliberateStop && derived == ServerState.Failed)
+        if (PollDerivedFailureIgnoredDuringDeliberateStop(_deliberateStop, derived))
         {
             CancelScheduledAutoRestart();
             return;
@@ -3048,10 +3048,42 @@ public sealed class LlamaManager
         ServerStatus = derived;
     }
 
+    /// <summary>
+    /// A poll-derived <see cref="ServerState.Failed"/> while the app is
+    /// deliberately stopping must not flip state or schedule a restart. Pure so
+    /// the rule is unit-testable without a supervisor tick.
+    /// </summary>
+    internal static bool PollDerivedFailureIgnoredDuringDeliberateStop(
+        bool deliberateStop,
+        ServerState derived)
+        => deliberateStop && derived == ServerState.Failed;
+
+    /// <summary>
+    /// Whether an unexpected exit may schedule an automatic restart.
+    /// <paramref name="requireOwnership"/> is true on the first poll that
+    /// notices loss; false on a failed restart retry. Pure so eligibility is
+    /// unit-testable without a process.
+    /// </summary>
+    internal static bool AutoRestartMaySchedule(
+        bool deliberateStop,
+        bool autoRestartEnabled,
+        bool requireOwnership,
+        bool ownsManagedServer)
+        => !deliberateStop
+           && autoRestartEnabled
+           && (!requireOwnership || ownsManagedServer);
+
+    /// <summary>
+    /// The tray should not flash a failure toast while a restart is already
+    /// scheduled — the user chose recovery. Mirrors the MainWindow guard.
+    /// </summary>
+    internal static bool ShouldSurfacePollFailureToast(bool autoRestartPending)
+        => !autoRestartPending;
+
     private bool HandleUnexpectedExit(bool requireOwnership)
     {
-        if (_deliberateStop || !_autoRestartEnabled) return false;
-        if (requireOwnership && !OwnsManagedServer()) return false;
+        if (!AutoRestartMaySchedule(_deliberateStop, _autoRestartEnabled, requireOwnership, OwnsManagedServer()))
+            return false;
 
         var now = DateTime.UtcNow;
         ServerRestartPolicy.Decision decision;

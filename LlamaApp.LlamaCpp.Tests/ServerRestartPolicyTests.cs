@@ -150,6 +150,21 @@ public class ServerRestartPolicyTests
     }
 
     [Fact]
+    public void Decide_RejectsNonPositiveFailureLimit()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => ServerRestartPolicy.Decide(
+                true, ServerExitKind.Unexpected, [], Now, failureLimit: 0));
+    }
+
+    [Fact]
+    public void UnclassifiedExitKind_ThrowsSoNewKindsMustBeHandled()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => ServerRestartPolicy.Decide(true, (ServerExitKind)99, [], Now));
+    }
+
+    [Fact]
     public void LimitOfOne_LeavesTheFirstExitFailed()
     {
         var decision = ServerRestartPolicy.Decide(
