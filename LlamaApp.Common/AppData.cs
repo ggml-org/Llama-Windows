@@ -26,7 +26,7 @@ public static class AppData
     internal static void SetRootOverrideForTests(string? root)
     {
         _rootOverrideForTests = root;
-        if (TestAppDataEnvironment.IsActive)
+        if (_assemblyRootForTests is not null)
             Log.RelocateToAppDataRootForTests();
     }
 

@@ -1,22 +1,27 @@
-namespace LlamaApp.Common;
+using LlamaApp.Common;
+
+namespace LlamaApp.TestSupport;
 
 /// <summary>
-/// Redirects <see cref="AppData.Root"/> and <see cref="Log.LogDirectory"/> away
-/// from the real per-user folder for the duration of a test-host process.
+/// Redirects <see cref="AppData.Root"/> and logs for a test-host process.
 /// Activated from each test assembly's module initializer.
 /// </summary>
-internal static class TestAppDataEnvironment
+public static class TestAppDataEnvironment
 {
     private static int _initialized;
 
-    internal static bool IsActive => Volatile.Read(ref _initialized) != 0;
+    public static bool IsActive => Volatile.Read(ref _initialized) != 0;
 
-    internal static string? AssemblyRoot { get; private set; }
+    public static string? AssemblyRoot { get; private set; }
 
-    internal static void EnsureInitialized()
+    /// <summary>Idempotent; returns the per-run assembly root directory.</summary>
+    public static string EnsureInitialized()
     {
+        if (Volatile.Read(ref _initialized) != 0 && AssemblyRoot is not null)
+            return AssemblyRoot;
+
         if (Interlocked.CompareExchange(ref _initialized, 1, 0) != 0)
-            return;
+            return AssemblyRoot ?? throw new InvalidOperationException("test app data not ready");
 
         AssemblyRoot = Path.Combine(
             Path.GetTempPath(),
@@ -26,9 +31,18 @@ internal static class TestAppDataEnvironment
         Log.RelocateToAppDataRootForTests();
 
         AppDomain.CurrentDomain.ProcessExit += static (_, _) => Shutdown();
+        return AssemblyRoot;
     }
 
-    internal static void Shutdown()
+    public static string CreateScopedDirectory(string category)
+    {
+        var root = EnsureInitialized();
+        var dir = Path.Combine(root, category, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    public static void Shutdown()
     {
         if (Interlocked.Exchange(ref _initialized, 0) == 0)
             return;

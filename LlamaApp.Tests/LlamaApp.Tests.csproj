@@ -46,4 +46,9 @@
         <ProjectReference Include="..\LlamaApp.HuggingFace\LlamaApp.HuggingFace.csproj" />
     </ItemGroup>
 
+    <ItemGroup>
+        <Compile Include="..\LlamaApp.LlamaCpp.Tests\TestSupport\**\*.cs"
+                  Link="TestSupport\%(RecursiveDir)%(Filename)%(Extension)" />
+    </ItemGroup>
+
 </Project>

@@ -1,4 +1,5 @@
 using LlamaApp.Common;
+using LlamaApp.TestSupport;
 using Xunit;
 
 namespace LlamaApp.Tests;
@@ -97,10 +98,7 @@ internal sealed class IsolatedSettingsScope : IDisposable
             ".llama");
         _realSnapshot = RealUserDataSnapshot.Capture(_realAppDataDir, _realLlamaDir);
 
-        AppDataDir = Path.Combine(
-            Path.GetTempPath(),
-            "llama-settings-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(AppDataDir);
+        AppDataDir = TestAppDataEnvironment.CreateScopedDirectory("settings-scopes");
         AppData.SetRootOverrideForTests(AppDataDir);
         Settings.ResetCurrentForTests();
 
@@ -110,9 +108,12 @@ internal sealed class IsolatedSettingsScope : IDisposable
 
     public void AssertRootIsIsolated()
     {
-        Assert.Equal(AppDataDir, AppData.Root);
-        Assert.Equal(Path.Combine(AppDataDir, "settings.json"), Path.Combine(AppData.Root, "settings.json"));
-        Assert.StartsWith(TestAppDataEnvironment.AssemblyRoot!, AppDataDir, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(TestPathIsolation.Normalize(AppDataDir), TestPathIsolation.Normalize(AppData.Root));
+        Assert.Equal(
+            TestPathIsolation.Normalize(Path.Combine(AppDataDir, "settings.json")),
+            TestPathIsolation.Normalize(Path.Combine(AppData.Root, "settings.json")));
+        Assert.True(TestPathIsolation.IsPathUnderDirectory(TestAppDataEnvironment.AssemblyRoot!, AppDataDir));
+        TestPathIsolation.AssertNotUnderProductionUserFolders(AppDataDir, _realAppDataDir, _realLlamaDir);
     }
 
     public void AssertRealUserPathsUnchanged() =>
@@ -122,7 +123,7 @@ internal sealed class IsolatedSettingsScope : IDisposable
     {
         Log.Info("settings storage isolation probe");
         var scopedLog = TodayLogPath(Log.LogDirectory);
-        Assert.StartsWith(AppDataDir, Log.LogDirectory, StringComparison.OrdinalIgnoreCase);
+        Assert.True(TestPathIsolation.IsPathUnderDirectory(AppDataDir, Log.LogDirectory));
         Assert.True(File.Exists(scopedLog));
         Assert.True(new FileInfo(scopedLog).Length > _scopedLogLengthBefore);
     }
@@ -190,6 +191,33 @@ public sealed class SettingsStorageIsolationTests
         scope.AssertRealUserPathsUnchanged();
     }
 
+<<<<<<< HEAD
+=======
+    [Fact]
+    public void Load_MigratesLegacyServeArguments_OnlyToIsolatedOverridesFile()
+    {
+        using var scope = IsolatedSettingsScope.EnterWithMigrationTarget();
+        var modelId = "org/repo-Q4_K_M.gguf";
+        var settingsPath = Path.Combine(scope.AppDataDir, "settings.json");
+        var legacyJson = JsonSerializer.Serialize(new
+        {
+            ModelServeArguments = new Dictionary<string, string> { [modelId] = "--jinja" },
+        });
+        File.WriteAllText(settingsPath, legacyJson);
+        Settings.ResetCurrentForTests();
+
+        _ = Settings.Current;
+
+        Assert.NotNull(scope.MigrationOverridesPath);
+        Assert.True(File.Exists(scope.MigrationOverridesPath));
+        var ini = File.ReadAllText(scope.MigrationOverridesPath);
+        Assert.Contains("jinja", ini, StringComparison.Ordinal);
+        scope.AssertRootIsIsolated();
+        scope.AssertLoggingUsedScopedDirectory();
+        scope.AssertRealUserPathsUnchanged();
+    }
+
+>>>>>>> 0458d52 (Nest settings test scopes under assembly root; move test env to TestSupport)
     private static Settings? GetSettingsCurrentField()
     {
         var field = typeof(Settings).GetField(
