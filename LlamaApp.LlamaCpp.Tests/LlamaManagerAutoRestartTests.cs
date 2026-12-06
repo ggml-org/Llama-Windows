@@ -274,31 +274,37 @@ public sealed class LlamaManagerAutoRestartTests : IDisposable
     }
 
     [Fact]
-    public void ApplyPolledStatus_WhenRunningToFailed_InvokesAutoRestart()
+    public async Task ApplyPolledStatus_WhenRunningToFailed_InvokesAutoRestart()
     {
         const int managedPid = 9_999_991;
         var mgr = NewManager();
         mgr.AutoRestartOnUnexpectedExit = true;
-        mgr.AutoRestartTestDelayAsync = (_, _) => Task.CompletedTask;
+        var harness = new PollAutoRestartTestHarness();
+        harness.Wire(mgr);
         File.WriteAllText(Path.Combine(_dir, ".llama.pid"), managedPid.ToString());
         SetServerStatus(mgr, LlamaManager.ServerState.Running);
         SetManagedPid(mgr, managedPid);
 
         InvokeApplyPolledStatus(mgr, LlamaManager.ServerState.Failed);
 
+        await harness.WaitUntilDelayWorkerEnteredAsync(TimeSpan.FromSeconds(10));
         Assert.True(mgr.AutoRestartPending);
         Assert.False(File.Exists(Path.Combine(_dir, ".llama.pid")));
+        harness.ReleaseDelay();
+        await Task.Delay(200);
+        Assert.True(harness.StartCalls >= 1);
     }
 
     [Fact]
-    public void ApplyPolledStatus_WhenRunningToFailed_WithExitedSpawnHandle_InvokesAutoRestart()
+    public async Task ApplyPolledStatus_WhenRunningToFailed_WithExitedSpawnHandle_InvokesAutoRestart()
     {
         using var exited = TestProcessHelpers.StartExitedChild();
         Assert.True(exited.HasExited);
 
         var mgr = NewManager();
         mgr.AutoRestartOnUnexpectedExit = true;
-        mgr.AutoRestartTestDelayAsync = (_, _) => Task.CompletedTask;
+        var harness = new PollAutoRestartTestHarness();
+        harness.Wire(mgr);
         File.WriteAllText(Path.Combine(_dir, ".llama.pid"), exited.Id.ToString());
         SetServerStatus(mgr, LlamaManager.ServerState.Running);
         SetManagedPid(mgr, exited.Id);
@@ -306,8 +312,12 @@ public sealed class LlamaManagerAutoRestartTests : IDisposable
 
         InvokeApplyPolledStatus(mgr, LlamaManager.ServerState.Failed);
 
+        await harness.WaitUntilDelayWorkerEnteredAsync(TimeSpan.FromSeconds(10));
         Assert.True(mgr.AutoRestartPending);
         Assert.False(File.Exists(Path.Combine(_dir, ".llama.pid")));
+        harness.ReleaseDelay();
+        await Task.Delay(200);
+        Assert.True(harness.StartCalls >= 1);
     }
 
     [Fact]
@@ -326,15 +336,17 @@ public sealed class LlamaManagerAutoRestartTests : IDisposable
     }
 
     [Fact]
-    public void ApplyPolledStatus_WhenFailedToRunning_CancelsScheduledRestart()
+    public async Task ApplyPolledStatus_WhenFailedToRunning_CancelsScheduledRestart()
     {
         var mgr = NewManager();
         mgr.AutoRestartOnUnexpectedExit = true;
-        mgr.AutoRestartTestDelayAsync = (_, _) => Task.CompletedTask;
+        var harness = new PollAutoRestartTestHarness();
+        harness.Wire(mgr);
         File.WriteAllText(Path.Combine(_dir, ".llama.pid"), "4242");
         SetServerStatus(mgr, LlamaManager.ServerState.Running);
         SetManagedPid(mgr, 9_999_993);
         InvokeApplyPolledStatus(mgr, LlamaManager.ServerState.Failed);
+        await harness.WaitUntilDelayWorkerEnteredAsync(TimeSpan.FromSeconds(10));
         Assert.True(mgr.AutoRestartPending);
 
         SetServerStatus(mgr, LlamaManager.ServerState.Failed);

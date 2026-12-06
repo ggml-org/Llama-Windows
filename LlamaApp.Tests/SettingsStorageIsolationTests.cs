@@ -1,83 +1,123 @@
+using System.Text.Json;
 using LlamaApp.Common;
 using Xunit;
 
 namespace LlamaApp.Tests;
 
-/// <summary>
-/// One isolated app-data root for the whole collection so <see cref="Settings"/>
-/// never reads or writes the real per-user folders during these tests.
-/// </summary>
-public sealed class SettingsTestIsolation : IDisposable
+internal sealed class RealFolderSnapshot
 {
-    public string AppDataDir { get; }
+    private readonly bool _existed;
+    private readonly Dictionary<string, DateTime> _writeUtc;
 
+    private RealFolderSnapshot(bool existed, Dictionary<string, DateTime> writeUtc)
+    {
+        _existed = existed;
+        _writeUtc = writeUtc;
+    }
+
+    public static RealFolderSnapshot Capture(string dir)
+    {
+        if (!Directory.Exists(dir))
+            return new RealFolderSnapshot(false, new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase));
+
+        var map = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            map[file] = File.GetLastWriteTimeUtc(file);
+        return new RealFolderSnapshot(true, map);
+    }
+
+    public void AssertUnchanged(string dir)
+    {
+        if (!_existed)
+        {
+            Assert.False(Directory.Exists(dir));
+            return;
+        }
+
+        Assert.True(Directory.Exists(dir));
+        var now = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            now[file] = File.GetLastWriteTimeUtc(file);
+
+        Assert.Equal(
+            _writeUtc.Keys.OrderBy(static x => x, StringComparer.OrdinalIgnoreCase).ToArray(),
+            now.Keys.OrderBy(static x => x, StringComparer.OrdinalIgnoreCase).ToArray());
+        foreach (var (path, wasUtc) in _writeUtc)
+            Assert.Equal(wasUtc, now[path]);
+    }
+}
+
+internal sealed class IsolatedSettingsScope : IDisposable
+{
+    private readonly RealFolderSnapshot _realAppDataSnapshot;
+    private readonly RealFolderSnapshot _realLlamaSnapshot;
     private readonly string _realAppDataDir;
     private readonly string _realLlamaDir;
-    private readonly string? _realAppDataMarker;
-    private readonly string? _realLlamaMarker;
 
-    public SettingsTestIsolation()
+    public string AppDataDir { get; }
+
+    public string? MigrationOverridesPath { get; }
+
+    private IsolatedSettingsScope(bool enableMigrationTarget)
     {
-        AppDataDir = Path.Combine(Path.GetTempPath(), "llama-settings-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(AppDataDir);
-        AppData.SetRootOverrideForTests(AppDataDir);
-        Settings.ResetCurrentForTests();
-
         _realAppDataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Llama");
         _realLlamaDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".llama");
-        _realAppDataMarker = TouchMarkerIfParentExists(_realAppDataDir);
-        _realLlamaMarker = TouchMarkerIfParentExists(_realLlamaDir);
+        _realAppDataSnapshot = RealFolderSnapshot.Capture(_realAppDataDir);
+        _realLlamaSnapshot = RealFolderSnapshot.Capture(_realLlamaDir);
+
+        AppDataDir = Path.Combine(Path.GetTempPath(), "llama-settings-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(AppDataDir);
+        AppData.SetRootOverrideForTests(AppDataDir);
+        Settings.ResetCurrentForTests();
+
+        if (enableMigrationTarget)
+        {
+            var llamaDir = Path.Combine(AppDataDir, ".llama");
+            Directory.CreateDirectory(llamaDir);
+            MigrationOverridesPath = Path.Combine(llamaDir, Llama.UserModelOverrides.FileName);
+            Settings.MigrationOverridesTargetForTests = new Llama.UserModelOverrides(MigrationOverridesPath);
+        }
+    }
+
+    public static IsolatedSettingsScope Enter() => new(enableMigrationTarget: false);
+
+    public static IsolatedSettingsScope EnterWithMigrationTarget() => new(enableMigrationTarget: true);
+
+    public void AssertRootIsIsolated()
+    {
+        Assert.Equal(AppDataDir, AppData.Root);
+        var expectedSettings = Path.Combine(AppDataDir, "settings.json");
+        Assert.Equal(expectedSettings, Path.Combine(AppData.Root, "settings.json"));
+    }
+
+    public void AssertRealUserPathsUnchanged()
+    {
+        _realAppDataSnapshot.AssertUnchanged(_realAppDataDir);
+        _realLlamaSnapshot.AssertUnchanged(_realLlamaDir);
     }
 
     public void Dispose()
     {
+        Settings.MigrationOverridesTargetForTests = null;
         AppData.SetRootOverrideForTests(null);
         Settings.ResetCurrentForTests();
         try { Directory.Delete(AppDataDir, recursive: true); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-    }
-
-    public void AssertRealAppDataUntouched() => AssertMarkerUnchanged(_realAppDataDir, _realAppDataMarker);
-
-    public void AssertRealLlamaUntouched() => AssertMarkerUnchanged(_realLlamaDir, _realLlamaMarker);
-
-    private static string? TouchMarkerIfParentExists(string dir)
-    {
-        var parent = Path.GetDirectoryName(dir);
-        if (parent is null || !Directory.Exists(parent)) return null;
-        Directory.CreateDirectory(dir);
-        var marker = Path.Combine(dir, ".cursor-agent-settings-test-marker");
-        File.WriteAllText(marker, DateTime.UtcNow.Ticks.ToString());
-        return marker;
-    }
-
-    private static void AssertMarkerUnchanged(string dir, string? markerPath)
-    {
-        if (markerPath is null) return;
-        Assert.True(File.Exists(markerPath), $"expected marker under {dir}");
+        AssertRealUserPathsUnchanged();
     }
 }
 
-[CollectionDefinition(nameof(SettingsTestCollection))]
-public sealed class SettingsTestCollection : ICollectionFixture<SettingsTestIsolation>;
-
-/// <summary>
-/// Proves settings load/save never touch the real per-user folders when tests
-/// run with an isolated <see cref="AppData.Root"/>.
-/// </summary>
-[Collection(nameof(SettingsTestCollection))]
-public sealed class SettingsStorageIsolationTests(SettingsTestIsolation isolation)
+public sealed class SettingsStorageIsolationTests
 {
-    private readonly SettingsTestIsolation _isolation = isolation;
-
     [Fact]
-    public void NewSettings_DoesNotTouchCurrentSingletonOrRealAppData()
+    public void NewSettings_DoesNotLoadSingletonOrTouchRealUserPaths()
     {
+        using var scope = IsolatedSettingsScope.Enter();
         Settings.ResetCurrentForTests();
         var singletonBefore = GetSettingsCurrentField();
 
@@ -85,15 +125,15 @@ public sealed class SettingsStorageIsolationTests(SettingsTestIsolation isolatio
 
         Assert.Same(singletonBefore, GetSettingsCurrentField());
         Assert.Equal(12_345, instance.ServerPort);
-        Assert.False(File.Exists(Path.Combine(_isolation.AppDataDir, "settings.json")));
-        _isolation.AssertRealAppDataUntouched();
-        _isolation.AssertRealLlamaUntouched();
+        scope.AssertRootIsIsolated();
+        scope.AssertRealUserPathsUnchanged();
     }
 
     [Fact]
     public void Current_LoadsFromIsolatedAppDataRoot()
     {
-        var settingsPath = Path.Combine(_isolation.AppDataDir, "settings.json");
+        using var scope = IsolatedSettingsScope.Enter();
+        var settingsPath = Path.Combine(scope.AppDataDir, "settings.json");
         File.WriteAllText(settingsPath, """{"ServerPort":7711,"AutoRestartServer":true}""");
         Settings.ResetCurrentForTests();
 
@@ -101,18 +141,20 @@ public sealed class SettingsStorageIsolationTests(SettingsTestIsolation isolatio
 
         Assert.Equal(7711, loaded.ServerPort);
         Assert.True(loaded.AutoRestartServer);
-        _isolation.AssertRealAppDataUntouched();
+        scope.AssertRootIsIsolated();
+        scope.AssertRealUserPathsUnchanged();
     }
 
     [Fact]
     public void Save_WritesOnlyUnderIsolatedAppDataRoot()
     {
+        using var scope = IsolatedSettingsScope.Enter();
         var s = new Settings { ServerPort = 8811 };
         Assert.True(s.Save());
 
-        Assert.True(File.Exists(Path.Combine(_isolation.AppDataDir, "settings.json")));
-        _isolation.AssertRealAppDataUntouched();
-        _isolation.AssertRealLlamaUntouched();
+        Assert.True(File.Exists(Path.Combine(scope.AppDataDir, "settings.json")));
+        scope.AssertRootIsIsolated();
+        scope.AssertRealUserPathsUnchanged();
     }
 
     private static Settings? GetSettingsCurrentField()
