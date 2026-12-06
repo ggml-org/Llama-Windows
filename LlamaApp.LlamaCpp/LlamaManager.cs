@@ -3040,7 +3040,9 @@ public sealed class LlamaManager
             }
         }
 
-        if (derived == ServerState.Failed && PollFailureRetiresIdentity(processAlive))
+        var confirmedProcessLoss = derived == ServerState.Failed && PollFailureRetiresIdentity(processAlive);
+        var handledUnexpectedExit = false;
+        if (confirmedProcessLoss)
         {
             if (TestBumpIdentityRevisionBeforeRetire)
             {
@@ -3048,14 +3050,18 @@ public sealed class LlamaManager
                     _serverIdentityRevision++;
             }
 
+            // Ownership must be decided before RetireServerIdentity — retirement
+            // clears the managed PID file and handle (see OwnsManagedServer).
+            if (AutoRestartHandling.ShouldInvokeAutoRestartOnPollFailure(derived, observed, processAlive))
+                handledUnexpectedExit = HandleUnexpectedExit(requireOwnership: true);
+
             if (!RetireServerIdentity(identityRevision))
                 return;
         }
 
         if (derived == observed) return;
 
-        if (AutoRestartHandling.ShouldInvokeAutoRestartOnPollFailure(derived, observed, processAlive)
-            && HandleUnexpectedExit(requireOwnership: true))
+        if (handledUnexpectedExit)
             return;
 
         if (derived == ServerState.Failed)

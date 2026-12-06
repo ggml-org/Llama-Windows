@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using LlamaApp.Llama;
 using Xunit;
@@ -275,16 +276,45 @@ public sealed class LlamaManagerAutoRestartTests : IDisposable
     [Fact]
     public void ApplyPolledStatus_WhenRunningToFailed_InvokesAutoRestart()
     {
+        const int managedPid = 9_999_991;
         var mgr = NewManager();
         mgr.AutoRestartOnUnexpectedExit = true;
         mgr.AutoRestartTestDelayAsync = (_, _) => Task.CompletedTask;
-        File.WriteAllText(Path.Combine(_dir, ".llama.pid"), "4242");
+        File.WriteAllText(Path.Combine(_dir, ".llama.pid"), managedPid.ToString());
         SetServerStatus(mgr, LlamaManager.ServerState.Running);
-        SetManagedPid(mgr, 9_999_991);
+        SetManagedPid(mgr, managedPid);
 
         InvokeApplyPolledStatus(mgr, LlamaManager.ServerState.Failed);
 
         Assert.True(mgr.AutoRestartPending);
+        Assert.False(File.Exists(Path.Combine(_dir, ".llama.pid")));
+    }
+
+    [Fact]
+    public void ApplyPolledStatus_WhenRunningToFailed_WithExitedSpawnHandle_InvokesAutoRestart()
+    {
+        using var exited = Process.Start(new ProcessStartInfo
+        {
+            FileName = "sleep",
+            Arguments = "0",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+        exited.WaitForExit();
+        Assert.True(exited.HasExited);
+
+        var mgr = NewManager();
+        mgr.AutoRestartOnUnexpectedExit = true;
+        mgr.AutoRestartTestDelayAsync = (_, _) => Task.CompletedTask;
+        File.WriteAllText(Path.Combine(_dir, ".llama.pid"), exited.Id.ToString());
+        SetServerStatus(mgr, LlamaManager.ServerState.Running);
+        SetManagedPid(mgr, exited.Id);
+        SetServerProcess(mgr, exited);
+
+        InvokeApplyPolledStatus(mgr, LlamaManager.ServerState.Failed);
+
+        Assert.True(mgr.AutoRestartPending);
+        Assert.False(File.Exists(Path.Combine(_dir, ".llama.pid")));
     }
 
     [Fact]
@@ -522,6 +552,15 @@ public sealed class LlamaManagerAutoRestartTests : IDisposable
               "_serverManagedPid",
               BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(mgr, pid);
       }
+  }
+
+  private static void SetServerProcess(LlamaManager mgr, Process process)
+  {
+      var tailGate = Manager.GetField("_tailGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(mgr);
+      lock (tailGate!)
+          Manager.GetField(
+              "_serverProcess",
+              BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(mgr, process);
   }
 
   private static void InvokeDeliberateStop(LlamaManager mgr)
