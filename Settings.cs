@@ -180,6 +180,13 @@ public sealed class Settings
     public string CustomServeArguments { get; set; } = "";
 
     /// <summary>
+    /// When true, Llama starts the managed llama server again after it exits
+    /// unexpectedly. Off by default. Applied live via
+    /// <see cref="Llama.LlamaManager.AutoRestartOnUnexpectedExit"/>.
+    /// </summary>
+    public bool AutoRestartServer { get; set; }
+
+    /// <summary>
     /// Whether Llama should launch automatically when the user signs in to
     /// Windows. The authoritative state is the presence of the startup
     /// shortcut managed by <see cref="StartupHelper"/> (in the user's Startup

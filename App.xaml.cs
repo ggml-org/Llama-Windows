@@ -198,6 +198,9 @@ namespace LlamaApp
             // template sitting where users look is how the feature gets found.
             Llama.UserModelOverrides.Shared.SeedTemplateIfNeeded();
             Llama.LlamaManager.Initialize(serverConfig.Port, serverConfig.Listen.Address, serverConfig.ApiKey);
+            Llama.LlamaManager.Shared.AutoRestartOnUnexpectedExit = Settings.Current.AutoRestartServer;
+            Common.Log.Info(
+                $"auto-restart on unexpected exit: {(Settings.Current.AutoRestartServer ? "on" : "off")}");
 
             // The app is tray-only: the main window is created but never shown
             // on launch. It is revealed on demand as a flyout anchored to the
@@ -428,6 +431,7 @@ namespace LlamaApp
             try
             {
                 var manager = Llama.LlamaManager.Shared;
+                manager.AutoRestartOnUnexpectedExit = Settings.Current.AutoRestartServer;
                 if (!manager.ApplyLaunchSettings(BuildLaunchSettings(ResolveServerConfiguration())))
                     return;
 
