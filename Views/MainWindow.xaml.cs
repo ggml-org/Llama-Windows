@@ -2616,7 +2616,8 @@ namespace LlamaApp.Views
                 // transition into Failed so it isn't missed while hidden.
                 var serverStatus = LlamaManager.Shared.ServerStatus;
                 if (serverStatus == LlamaManager.ServerState.Failed &&
-                    _lastServerStatus != LlamaManager.ServerState.Failed)
+                    _lastServerStatus != LlamaManager.ServerState.Failed &&
+                    !LlamaManager.Shared.AutoRestartPending)
                 {
                     NotifyWhenHidden("Llama server stopped",
                         LlamaManager.Shared.FailureMessage

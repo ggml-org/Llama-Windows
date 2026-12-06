@@ -9,10 +9,26 @@ namespace LlamaApp.Common;
 /// </summary>
 public static class AppData
 {
-    /// <summary>Root folder for all per-user app data (<c>%LOCALAPPDATA%\Llama</c>).</summary>
-    public static readonly string Root = Path.Combine(
+    private static string? _assemblyRootForTests;
+    private static string? _rootOverrideForTests;
+
+    private static readonly string ProductionRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Llama");
+
+    /// <summary>Root folder for all per-user app data (<c>%LOCALAPPDATA%\Llama</c>).</summary>
+    public static string Root => _rootOverrideForTests ?? _assemblyRootForTests ?? ProductionRoot;
+
+    /// <summary>Baseline per-run test root; nested scopes override on top.</summary>
+    internal static void SetAssemblyRootForTests(string? root) => _assemblyRootForTests = root;
+
+    /// <summary>Directs app data reads/writes to an isolated folder in tests.</summary>
+    internal static void SetRootOverrideForTests(string? root)
+    {
+        _rootOverrideForTests = root;
+        if (_assemblyRootForTests is not null)
+            Log.RelocateToAppDataRootForTests();
+    }
 
     private static readonly string LegacyRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
