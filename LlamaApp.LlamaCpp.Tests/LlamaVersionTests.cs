@@ -12,6 +12,16 @@ namespace LlamaApp.LlamaCpp.Tests;
 /// </summary>
 public sealed class LlamaVersionTests
 {
+    [Fact]
+    public void RuntimePin_TagParsesToThePinnedBuildFloor()
+    {
+        // Every pin bump must keep LLAMA_VERSION a recognizable b<number> tag —
+        // RuntimePinFixture and IsPinnedOrNewer tests depend on it.
+        Assert.Equal(13004u, LlamaVersion.ParseInstalledBuild(LlamaVersion.LLAMA_VERSION));
+        Assert.True(LlamaVersion.IsPinnedOrNewer($"llama-server (llama) b{RuntimePinFixture.Build(0)} (abcdef)"));
+        Assert.False(LlamaVersion.IsPinnedOrNewer($"llama-server (llama) b{RuntimePinFixture.Build(-1)} (abcdef)"));
+    }
+
     // ---- ParseInstalledBuild: llama --version output ----
 
     [Theory]
