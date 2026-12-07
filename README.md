@@ -9,8 +9,11 @@ Llama runs [llama.cpp](https://github.com/ggml-org/llama.cpp) models locally on 
 <a href="https://apps.microsoft.com/detail/9PPPSM6Q21Q6?cid=github-ggml-org-llama-win&amp;mode=full">
   <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get Llama from the Microsoft Store" width="200" />
 </a>
+<a href="https://github.com/ggml-org/Llama-Windows/releases/latest">
+  <img src=".images/download-github.svg" alt="Download Llama from GitHub" width="200" />
+</a>
 
-Or download the latest signed `.msixbundle` from [Releases](https://github.com/ggml-org/Llama-Windows/releases) and double-click it to install. The bundle includes both x64 and ARM64.
+The GitHub release includes a signed `.msixbundle` for x64 and ARM64. Download it and double-click to install.
 
 ## Run a model
 
