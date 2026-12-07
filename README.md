@@ -6,12 +6,15 @@ Llama runs [llama.cpp](https://github.com/ggml-org/llama.cpp) models locally on 
 
 ## Install
 
-<a href="https://apps.microsoft.com/detail/9PPPSM6Q21Q6?cid=github-ggml-org-llama-win&amp;mode=full">
-  <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get Llama from the Microsoft Store" width="200" />
-</a>
-<a href="https://github.com/ggml-org/Llama-Windows/releases/latest">
-  <img src=".images/download-github.svg" alt="Download Llama from GitHub" width="200" />
-</a>
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9PPPSM6Q21Q6?cid=github-ggml-org-llama-win&amp;mode=full">
+    <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get Llama from the Microsoft Store" width="200" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/ggml-org/Llama-Windows/releases/latest?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=llama-windows&amp;utm_content=readme-download-badge">
+    <img src=".images/download-github.svg" alt="Download Llama from GitHub Releases" width="200" />
+  </a>
+</p>
 
 The GitHub release includes a signed `.msixbundle` for x64 and ARM64. Download it and double-click to install.
 
