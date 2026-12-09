@@ -769,7 +769,7 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
     // shareable across Image elements, so one instance per brand serves all
     // rows. Callers are on the UI thread; the lock is belt-and-suspenders.
     private static readonly object LogoCacheLock = new();
-    private static readonly Dictionary<string, ImageSource?> LogoCache = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, ImageSource> LogoCache = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Set by the shell (MainWindow) from the effective theme: true while the

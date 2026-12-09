@@ -22,17 +22,17 @@ public class ModelFamilyTests
         [
             new ModelFamilySize
             {
-                Name = "Small", InputModalities = ["text", "audio"],
-                Builds = [Build("Q4_0", "2 GB", 2_000_000_000, "example/small")],
+                Name = "Small", InputModalities = new[] { "text", "audio" },
+                Builds = new[] { Build("Q4_0", "2 GB", 2_000_000_000, "example/small") },
             },
             new ModelFamilySize
             {
-                Name = "Large", InputModalities = ["text", "image", "video"],
-                Builds = [Build("Q8_0", "4 GB", 4_000_000_000, "example/large")],
+                Name = "Large", InputModalities = new[] { "text", "image", "video" },
+                Builds = new[] { Build("Q8_0", "4 GB", 4_000_000_000, "example/large") },
             },
         ]);
 
-        var repos = Catalog.Flatten((IReadOnlyList<ModelFamily>)[family]);
+        var repos = Catalog.Flatten((IReadOnlyList<ModelFamily>)new[] { family });
 
         Assert.Equal(new[] { "text", "audio" }, repos[0].InputModalities);
         Assert.False(repos[0].Vision);

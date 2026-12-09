@@ -206,7 +206,7 @@ public class OnboardingModelCardsTests
     {
         Name = name,
         Params = parameters,
-        InputModalities = ["text", "image"],
+        InputModalities = new[] { "text", "image" },
         Builds = builds,
     };
 

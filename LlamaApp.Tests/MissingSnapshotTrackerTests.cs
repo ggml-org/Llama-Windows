@@ -16,8 +16,8 @@ public class MissingSnapshotTrackerTests
     {
         var tracker = new MissingSnapshotTracker(threshold: 3);
 
-        Assert.Empty(tracker.Observe(["a", "b"], ["a"]));
-        Assert.Empty(tracker.Observe(["a", "b"], ["a"]));
+        Assert.Empty(tracker.Observe(new[] { "a", "b" }, new[] { "a" }));
+        Assert.Empty(tracker.Observe(new[] { "a", "b" }, new[] { "a" }));
     }
 
     [Fact]
@@ -25,9 +25,9 @@ public class MissingSnapshotTrackerTests
     {
         var tracker = new MissingSnapshotTracker(threshold: 3);
 
-        Assert.Empty(tracker.Observe(["a", "b"], ["a"]));   // miss 1
-        Assert.Empty(tracker.Observe(["a", "b"], ["a"]));   // miss 2
-        Assert.Equal(new[] { "b" }, tracker.Observe(["a", "b"], ["a"])); // miss 3 → expire
+        Assert.Empty(tracker.Observe(new[] { "a", "b" }, new[] { "a" }));   // miss 1
+        Assert.Empty(tracker.Observe(new[] { "a", "b" }, new[] { "a" }));   // miss 2
+        Assert.Equal(new[] { "b" }, tracker.Observe(new[] { "a", "b" }, new[] { "a" })); // miss 3 → expire
     }
 
     [Fact]
@@ -35,10 +35,10 @@ public class MissingSnapshotTrackerTests
     {
         var tracker = new MissingSnapshotTracker(threshold: 2);
 
-        Assert.Empty(tracker.Observe(["a"], []));      // miss 1
-        Assert.Empty(tracker.Observe(["a"], ["a"]));   // back → reset
-        Assert.Empty(tracker.Observe(["a"], []));      // miss 1 again
-        Assert.Equal(new[] { "a" }, tracker.Observe(["a"], [])); // miss 2 → expire
+        Assert.Empty(tracker.Observe(new[] { "a" }, []));      // miss 1
+        Assert.Empty(tracker.Observe(new[] { "a" }, new[] { "a" }));   // back → reset
+        Assert.Empty(tracker.Observe(new[] { "a" }, []));      // miss 1 again
+        Assert.Equal(new[] { "a" }, tracker.Observe(new[] { "a" }, [])); // miss 2 → expire
     }
 
     [Fact]
@@ -46,7 +46,7 @@ public class MissingSnapshotTrackerTests
     {
         var tracker = new MissingSnapshotTracker(threshold: 1);
 
-        Assert.Empty(tracker.Observe(["a", "b"], ["a", "b", "c"]));
+        Assert.Empty(tracker.Observe(new[] { "a", "b" }, new[] { "a", "b", "c" }));
     }
 
     [Fact]
@@ -54,7 +54,7 @@ public class MissingSnapshotTrackerTests
     {
         var tracker = new MissingSnapshotTracker(threshold: 1);
 
-        Assert.Equal(new[] { "a" }, tracker.Observe(["a"], []));
+        Assert.Equal(new[] { "a" }, tracker.Observe(new[] { "a" }, []));
         // Next observation with the same gap starts a fresh count (the row is
         // gone by then — the caller removed it), not an immediate re-expiry.
         Assert.Empty(tracker.Observe([], []));
@@ -65,7 +65,7 @@ public class MissingSnapshotTrackerTests
     {
         var tracker = new MissingSnapshotTracker(threshold: 3);
 
-        Assert.Empty(tracker.Observe(["Org/Repo:Q4_0"], ["ORG/REPO:q4_0"]));
+        Assert.Empty(tracker.Observe(new[] { "Org/Repo:Q4_0" }, new[] { "ORG/REPO:q4_0" }));
     }
 
     [Fact]
@@ -75,8 +75,8 @@ public class MissingSnapshotTrackerTests
         // an id that no longer exists.
         var tracker = new MissingSnapshotTracker(threshold: 2);
 
-        Assert.Empty(tracker.Observe(["gone"], []));  // miss 1
+        Assert.Empty(tracker.Observe(new[] { "gone" }, []));  // miss 1
         Assert.Empty(tracker.Observe([], []));        // row gone from the list entirely
-        Assert.Empty(tracker.Observe(["gone"], []));  // fresh count, not "miss 2"
+        Assert.Empty(tracker.Observe(new[] { "gone" }, []));  // fresh count, not "miss 2"
     }
 }

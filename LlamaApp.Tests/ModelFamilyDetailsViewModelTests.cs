@@ -23,11 +23,11 @@ public sealed class ModelFamilyDetailsViewModelTests
         var host = new FakeHost();
         var family = new ModelFamily
         {
-            Sizes =
-            [
-                new ModelFamilySize { InputModalities = ["text", "audio"], Builds = [Q4] },
-                new ModelFamilySize { InputModalities = ["text", "image", "video"], Builds = [BigQ4] },
-            ],
+            Sizes = new[]
+            {
+                new ModelFamilySize { InputModalities = new[] { "text", "audio" }, Builds = new[] { Q4 } },
+                new ModelFamilySize { InputModalities = new[] { "text", "image", "video" }, Builds = new[] { BigQ4 } },
+            },
         };
         var vm = new ModelFamilyDetailsViewModel(family, host);
         Assert.Equal("Text, Audio", vm.InputsText);
@@ -46,7 +46,7 @@ public sealed class ModelFamilyDetailsViewModelTests
     public void Empty_Family_And_Empty_Inputs_Have_Visible_Outcomes()
     {
         Assert.Equal("Unknown", new ModelFamilyDetailsViewModel(new ModelFamily(), new FakeHost()).InputsText);
-        var family = new ModelFamily { Sizes = [new ModelFamilySize { InputModalities = [] }] };
+        var family = new ModelFamily { Sizes = new[] { new ModelFamilySize { InputModalities = [] } } };
         Assert.Equal("None declared", new ModelFamilyDetailsViewModel(family, new FakeHost()).InputsText);
     }
 

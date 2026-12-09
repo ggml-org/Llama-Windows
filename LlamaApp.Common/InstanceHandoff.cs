@@ -221,6 +221,9 @@ public static class InstanceHandoff
     /// </summary>
     public static void Signal(string eventName = EventName)
     {
+        // Named events are a Windows-only concept — on other hosts nothing
+        // can ever be listening, so the signal is deterministically dropped.
+        if (!OperatingSystem.IsWindows()) return;
         try
         {
             using var existing = EventWaitHandle.OpenExisting(eventName);

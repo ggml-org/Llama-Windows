@@ -57,42 +57,50 @@ public static class HttpUserAgent
     /// </summary>
     internal static string NativeOsArchitecture()
     {
-        try
+        // Both probes below are Windows APIs; guarded explicitly so a
+        // non-Windows host deterministically skips them (instead of relying
+        // on the throws being caught) and falls through to the process
+        // architecture.
+        if (OperatingSystem.IsWindows())
         {
-            // The kernel writes this value at boot from the OS image's own
-            // personality — an emulated process inherits its view, but the
-            // registry still holds the machine's truth.
-            var raw = Microsoft.Win32.Registry.GetValue(
-                @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-                "PROCESSOR_ARCHITECTURE", null) as string;
-            if (string.Equals(raw, "ARM64", StringComparison.OrdinalIgnoreCase)) return "Arm64";
-            if (string.Equals(raw, "AMD64", StringComparison.OrdinalIgnoreCase)) return "X64";
-            if (string.Equals(raw, "x86", StringComparison.OrdinalIgnoreCase)) return "X86";
-            if (string.Equals(raw, "ARM", StringComparison.OrdinalIgnoreCase)) return "Arm";
-        }
-        catch
-        {
-            // Unreadable registry — fall through to the system APIs.
+            try
+            {
+                // The kernel writes this value at boot from the OS image's own
+                // personality — an emulated process inherits its view, but the
+                // registry still holds the machine's truth.
+                var raw = Microsoft.Win32.Registry.GetValue(
+                    @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                    "PROCESSOR_ARCHITECTURE", null) as string;
+                if (string.Equals(raw, "ARM64", StringComparison.OrdinalIgnoreCase)) return "Arm64";
+                if (string.Equals(raw, "AMD64", StringComparison.OrdinalIgnoreCase)) return "X64";
+                if (string.Equals(raw, "x86", StringComparison.OrdinalIgnoreCase)) return "X86";
+                if (string.Equals(raw, "ARM", StringComparison.OrdinalIgnoreCase)) return "Arm";
+            }
+            catch
+            {
+                // Unreadable registry — fall through to the system APIs.
+            }
+
+            try
+            {
+                GetNativeSystemInfo(out var info);
+                return info.ProcessorArchitecture switch
+                {
+                    9 => "X64",   // PROCESSOR_ARCHITECTURE_AMD64
+                    12 => "Arm64", // PROCESSOR_ARCHITECTURE_ARM64
+                    5 => "Arm",    // PROCESSOR_ARCHITECTURE_ARM
+                    0 => "X86",    // PROCESSOR_ARCHITECTURE_INTEL
+                    _ => RuntimeInformation.ProcessArchitecture.ToString(),
+                };
+            }
+            catch
+            {
+                // The call is unavailable — fall through to the process
+                // architecture below.
+            }
         }
 
-        try
-        {
-            GetNativeSystemInfo(out var info);
-            return info.ProcessorArchitecture switch
-            {
-                9 => "X64",   // PROCESSOR_ARCHITECTURE_AMD64
-                12 => "Arm64", // PROCESSOR_ARCHITECTURE_ARM64
-                5 => "Arm",    // PROCESSOR_ARCHITECTURE_ARM
-                0 => "X86",    // PROCESSOR_ARCHITECTURE_INTEL
-                _ => RuntimeInformation.ProcessArchitecture.ToString(),
-            };
-        }
-        catch
-        {
-            // Not a Windows host, or the call is unavailable — the process
-            // architecture is the best remaining answer.
-            return RuntimeInformation.ProcessArchitecture.ToString();
-        }
+        return RuntimeInformation.ProcessArchitecture.ToString();
     }
 
     /// <summary>The full SYSTEM_INFO layout — the API writes the entire

@@ -830,7 +830,7 @@ namespace LlamaApp.Views
                     Items.Add(new ModelFamilyListItemViewModel(family));
             }
 
-            _tailBuiltFrom = [.. Families];
+            _tailBuiltFrom = Families.ToList();
             _tailBuiltWithSeparator = withSeparator;
 
             UpdateRowDividers();

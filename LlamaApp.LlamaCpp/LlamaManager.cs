@@ -3028,6 +3028,12 @@ public sealed class LlamaManager
             // StopServer is in the middle of killing. Leaving Stopped is
             // always explicit: EnsureLlamaOrDownloadAsync / the relaunch button.
             (ServerState.Stopped, _) => ServerState.Stopped,
+            // Unnamed enum values (a ServerState cast from an arbitrary int)
+            // get exactly the mapping the named arms imply: an answering API
+            // proves Running; with no answer the state is left as observed —
+            // never invent a transition for a state we don't know.
+            (_, true) => ServerState.Running,
+            _ => current,
         };
 
     /// <summary>

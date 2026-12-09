@@ -170,6 +170,9 @@ public sealed class EnrolledFolderWatcher : IDisposable
         // else is a real watcher failure and keeps its stack.
         if (missing || ex is ArgumentException)
             Common.Log.Warn($"model folder not present; not watching it: {folder}");
+        else if (ex is null)
+            // A watcher failure with no attached exception: message only.
+            Common.Log.Warn($"model folder watcher failed; falling back to refresh-on-open: {folder}");
         else
             Common.Log.Warn(ex, $"model folder watcher failed; falling back to refresh-on-open: {folder}");
     }

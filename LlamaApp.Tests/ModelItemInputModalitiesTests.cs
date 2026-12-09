@@ -15,7 +15,7 @@ public class ModelItemInputModalitiesTests
         string modality, bool vision, bool audio, bool video)
     {
         var item = new ModelItem();
-        item.ApplyInputModalities(["text", modality]);
+        item.ApplyInputModalities(new[] { "text", modality });
         Assert.Equal(vision, item.Vision);
         Assert.Equal(audio, item.Audio);
         Assert.Equal(video, item.Video);
@@ -28,14 +28,14 @@ public class ModelItemInputModalitiesTests
         var changes = new List<string?>();
         item.PropertyChanged += (_, e) => changes.Add(e.PropertyName);
 
-        item.ApplyInputModalities(["text", "audio", "video"]);
+        item.ApplyInputModalities(new[] { "text", "audio", "video" });
         Assert.False(item.Vision);
         Assert.True(item.Audio);
         Assert.True(item.Video);
         Assert.Equal(new[] { "Vision", "Audio", "Video" }, changes);
 
         changes.Clear();
-        item.ApplyInputModalities(["text", "audio", "video"]);
+        item.ApplyInputModalities(new[] { "text", "audio", "video" });
         Assert.Empty(changes);
 
         item.ApplyInputModalities([]);

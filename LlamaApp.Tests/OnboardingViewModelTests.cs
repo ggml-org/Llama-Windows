@@ -671,7 +671,7 @@ public sealed class OnboardingViewModelTests
         Assert.True(vm.HasError);
         Assert.True(vm.OnModelPage);
 
-        host.Cards = () => [CardA];
+        host.Cards = () => new[] { CardA };
         await vm.RetryModelAsync();
 
         Assert.Equal(OnboardingStage.ChoosingModel, vm.Stage);
@@ -857,7 +857,7 @@ public sealed class OnboardingViewModelTests
         public Func<RuntimeInstallerOption, IProgress<RuntimeDownloadProgress>?, Task<RuntimeInstallResult>> Runtime
             = (_, _) => Task.FromResult(new RuntimeInstallResult(
                 true, RuntimeInstallOutcome.Launched, @"C:\temp\runtime.exe", null, null));
-        public Func<IReadOnlyList<OnboardingModelCard>> Cards = () => [CardA, CardB];
+        public Func<IReadOnlyList<OnboardingModelCard>> Cards = () => new[] { CardA, CardB };
         public bool ServerStartResult = true;
         public Func<IModel, IProgress<ModelDownloadProgress>?, Task<bool>> Download = (model, progress) =>
         {

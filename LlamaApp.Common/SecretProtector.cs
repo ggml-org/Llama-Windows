@@ -20,11 +20,16 @@ public static class SecretProtector
     /// <summary>
     /// Encrypts <paramref name="plain"/> for the current user (DPAPI,
     /// <c>CurrentUser</c> scope) and returns it as base64. Empty input yields
-    /// the empty string — an unset secret stays unset on disk.
+    /// the empty string — an unset secret stays unset on disk. On non-Windows
+    /// hosts there is no DPAPI to protect with, so a non-empty secret throws
+    /// <see cref="PlatformNotSupportedException"/> rather than silently
+    /// discarding it.
     /// </summary>
     public static string Protect(string plain)
     {
         if (string.IsNullOrEmpty(plain)) return "";
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("DPAPI secret protection requires Windows.");
         var encrypted = ProtectedData.Protect(
             Encoding.UTF8.GetBytes(plain), optionalEntropy: null, DataProtectionScope.CurrentUser);
         return Convert.ToBase64String(encrypted);
@@ -39,6 +44,9 @@ public static class SecretProtector
     public static string Unprotect(string? protectedBase64)
     {
         if (string.IsNullOrWhiteSpace(protectedBase64)) return "";
+        // No DPAPI off-Windows: the documented "unset" outcome, reached
+        // deterministically instead of via the catch below.
+        if (!OperatingSystem.IsWindows()) return "";
         try
         {
             var decrypted = ProtectedData.Unprotect(
