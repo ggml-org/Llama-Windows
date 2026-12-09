@@ -12,7 +12,7 @@
     Version="0.16.0.0" />
 
   <Properties>
-    <DisplayName>Llama App</DisplayName>
+    <DisplayName>Llama: Local AI</DisplayName>
     <PublisherDisplayName>Hugging Face Inc.</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -37,7 +37,7 @@
       Executable="$targetnametoken$.exe"
       EntryPoint="$targetentrypoint$">
       <uap:VisualElements
-        DisplayName="Llama"
+        DisplayName="Llama: Local AI"
         Description="Llama"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
