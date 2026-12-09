@@ -38,7 +38,7 @@ public sealed class LlamaManagerInstallStateTests : IDisposable
             _dir, startSupervisor: false);
 
     [Fact]
-    public async Task CancelledInstall_LeavesInstalling_RestoresIdle_AndRaisesStateChanged()
+    public async Task CancelledInstall_TouchesNoState_AndRaisesNoStateChanged()
     {
         var mgr = NewManager();
         var transitions = new List<LlamaManager.InstallState>();
@@ -50,12 +50,11 @@ public sealed class LlamaManagerInstallStateTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => mgr.InstallAsync(cts.Token));
 
-        // The active install state is gone (the pulse stops) and the event
-        // fired for both edges: entering and leaving Installing.
+        // The serialization gate is acquired before any state is touched, so
+        // an attempt cancelled before it starts never enters Installing and
+        // fires no StateChanged: the state machine is exactly as it was.
         Assert.Equal(LlamaManager.InstallState.Idle, mgr.State);
-        Assert.Equal(
-            new[] { LlamaManager.InstallState.Installing, LlamaManager.InstallState.Idle },
-            transitions);
+        Assert.Empty(transitions);
     }
 
     [Fact]

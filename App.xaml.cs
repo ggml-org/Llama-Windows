@@ -11,6 +11,27 @@ namespace LlamaApp
         private GlobalHotkey? _hotkey;
 
         /// <summary>
+        /// The first-run onboarding window while it is open (a launch still
+        /// owing onboarding — see
+        /// <see cref="OnboardingPresentation.ShouldShowOnboarding"/>).
+        /// Strongly referenced so it cannot be collected mid-flow (a WinUI
+        /// window is otherwise rooted only by its native peer); cleared when
+        /// the window closes.
+        /// </summary>
+        private OnboardingWindow? _onboarding;
+
+        /// <summary>
+        /// Handoff requests that arrived while the onboarding window was
+        /// open, held until it closes: onboarding drives the llama.cpp
+        /// installer and server startup itself, so a dispatch-driven
+        /// ensure/install/server-start launched alongside it would race it
+        /// for the installer and the server port. Replayed in arrival order
+        /// through <see cref="DispatchHandoff"/> (the existing path) when the
+        /// window closes — never dropped. UI-thread confined.
+        /// </summary>
+        private readonly List<Common.HandoffRequest> _onboardingDeferred = new();
+
+        /// <summary>
         /// In-flight <c>llama://install</c> downloads by server model id
         /// (<c>repo:quant</c>), for the install progress toast's Cancel
         /// button — these downloads have no MainWindow row to own a
@@ -186,6 +207,10 @@ namespace LlamaApp
             var installQuant = startupHandoff.Kind == Common.HandoffKind.Install ? startupHandoff.Quant : null;
             openModelFile ??= FirstGgufOnCommandLine();
 
+            // (The first-run onboarding gate is decided below, right after
+            // the handoff listener comes up — it must also see a pending
+            // second-instance request.)
+
             // Create the llama-server manager singleton with the configured
             // port and listen address BEFORE anything else can touch
             // LlamaManager.Shared — the MainWindow constructor below already
@@ -221,6 +246,31 @@ namespace LlamaApp
                 openWithEvent,
                 (_, _) => _dispatcher.TryEnqueue(HandleSecondLaunchSignal),
                 null, Timeout.Infinite, executeOnlyOnce: false);
+
+            // A request a second instance left BEFORE this listener existed
+            // is still pending in the handoff file (its signal was dropped
+            // with no listener). Consumed HERE — the listener now covers
+            // every later signal — so it counts as a startup handoff in the
+            // onboarding decision below instead of being dispatched behind
+            // the gate's back.
+            var pendingRequest = Common.InstanceHandoff.TryConsume();
+
+            // First-run onboarding: owed exactly until the resolved
+            // completion flag records it (a first run whose settings were
+            // saved before its window closed resumes — see
+            // OnboardingPresentation.ShouldShowOnboarding), and skipped for
+            // any launch into a task ("Open With" a .gguf — command line
+            // included — a share, a llama:// deep link, or the pending
+            // second-instance request consumed above): that request counts
+            // here so onboarding and a handoff-driven ensure/install can
+            // never start together. Every other launch keeps the existing
+            // startup.
+            var showOnboarding = OnboardingPresentation.ShouldShowOnboarding(
+                isFreshInstall: Settings.Current.FreshInstall,
+                onboardingCompleted: Settings.Current.OnboardingCompleted,
+                hasStartupHandoff: startupHandoff.Kind != Common.HandoffKind.None
+                    || openModelFile is not null
+                    || pendingRequest.Kind != Common.HandoffKind.None);
 
             // Toast notifications for background events (model loaded, download
             // failed) while the flyout is hidden. Clicking a toast re-opens the
@@ -265,18 +315,24 @@ namespace LlamaApp
             Common.Log.Info($"HF token: {(string.IsNullOrWhiteSpace(Settings.Current.HuggingFaceToken) ? "not set" : "configured")}");
             // Bring the server up in the background (see the ensure
             // description above). Fire-and-forget: a failure must never take
-            // the app down, so it is logged and swallowed.
-            _ = Task.Run(async () =>
+            // the app down, so it is logged and swallowed. Skipped on an
+            // onboarding launch: onboarding drives llama.cpp installation and
+            // server startup itself, and the background ensure would race it
+            // for the installer and the server port.
+            if (!showOnboarding)
             {
-                try
+                _ = Task.Run(async () =>
                 {
-                    await Llama.LlamaManager.Shared.EnsureLlamaOrDownloadAsync();
-                }
-                catch (Exception ex)
-                {
-                    Common.Log.Warn(ex, "startup server ensure failed");
-                }
-            });
+                    try
+                    {
+                        await Llama.LlamaManager.Shared.EnsureLlamaOrDownloadAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        Common.Log.Warn(ex, "startup server ensure failed");
+                    }
+                });
+            }
 
             // Spotlight-style prompt overlay, summoned by a global Alt+Space
             // hotkey. Created lazily on first press and reused thereafter; the
@@ -307,8 +363,16 @@ namespace LlamaApp
 
             // One-time first-run hint: the app is tray-only (no window appears
             // on launch) and the overlay hotkey is undiscoverable — tell the
-            // user both, exactly once.
-            if (!Settings.Current.TrayHintShown)
+            // user both, exactly once. On an onboarding launch the setup
+            // window teaches both (its model page shows the tray + Alt+Space
+            // overlay guidance), so the hint is consumed without firing a
+            // toast over onboarding; it is persisted with onboarding
+            // completion.
+            if (showOnboarding)
+            {
+                Settings.Current.TrayHintShown = true;
+            }
+            else if (!Settings.Current.TrayHintShown)
             {
                 Settings.Current.TrayHintShown = true;
                 Settings.Current.Save();
@@ -320,9 +384,9 @@ namespace LlamaApp
 
             // The .gguf this instance was opened for, or the text it received
             // as a share (see startupHandoff above) — now the tray, server
-            // pipeline and overlay all exist. A handoff left by a second
-            // instance that signalled before the listener was up is consumed
-            // here the same way.
+            // pipeline and overlay all exist. The pending second-instance
+            // request consumed above with the gate fills the fallback role
+            // the late TryConsume used to.
             var startupRequest = openModelFile is not null
                 ? Common.HandoffRequest.ForModel(openModelFile)
                 : (sharedPrompt is not null
@@ -331,8 +395,19 @@ namespace LlamaApp
                         ? Common.HandoffRequest.ForModelId(openModelId)
                         : (installRepo is not null
                             ? Common.HandoffRequest.ForInstall(installRepo, installQuant)
-                            : Common.InstanceHandoff.TryConsume())));
-            DispatchHandoff(startupRequest);
+                            : pendingRequest)));
+            // On a fresh install the onboarding window is the launch surface
+            // (created and strongly owned once the tray, server pipeline and
+            // overlay exist). The plain-launch dispatch below re-opens the
+            // flyout, which must not compete with the setup window — and with
+            // the pending handoff folded into the gate above, an owed
+            // onboarding launch carries no request to dispatch alongside it;
+            // any dispatch that still races the window is held until it
+            // closes (see DispatchHandoff).
+            if (showOnboarding)
+                ShowOnboardingWindow();
+            if (!showOnboarding || startupRequest.Kind != Common.HandoffKind.None)
+                DispatchHandoff(startupRequest);
 
             // Speculative-decoding draft heads (issue #97): watch the server's
             // model list — any model that appears unchecked (downloaded from
@@ -344,6 +419,48 @@ namespace LlamaApp
             // removed on disk refreshes the server's view without a restart
             // (fire-and-forget; the watcher owns its own threading).
             EnrolledFolderWatch.StartWatching();
+        }
+
+        /// <summary>
+        /// Creates and shows the first-run onboarding window (a launch still
+        /// owing onboarding — see
+        /// <see cref="OnboardingPresentation.ShouldShowOnboarding"/>),
+        /// strongly owning exactly one until it closes: the window drives
+        /// llama.cpp installation and server startup itself (the background
+        /// startup ensure is skipped for its launch), and finishing OR closing
+        /// it marks onboarding complete — persisted immediately so no later
+        /// launch shows it again. Handoff requests that arrived while it was
+        /// open are replayed on close.
+        /// </summary>
+        private void ShowOnboardingWindow()
+        {
+            if (_onboarding is not null) return;
+
+            Common.Log.Info("showing first-run onboarding (fresh install or resumed)");
+            var onboarding = new OnboardingWindow();
+            _onboarding = onboarding;
+            onboarding.Closed += (_, _) =>
+            {
+                // Finished or dismissed — either way this install is past
+                // onboarding. Drop the strong reference so the closed window
+                // can be collected.
+                _onboarding = null;
+                Settings.Current.OnboardingCompleted = true;
+                Settings.Current.Save();
+
+                // The requests held back while onboarding was open run now,
+                // in arrival order, through the normal dispatch path — the
+                // installer and the server port belong to the request
+                // pipeline again.
+                if (_onboardingDeferred.Count > 0)
+                {
+                    var held = _onboardingDeferred.ToArray();
+                    _onboardingDeferred.Clear();
+                    foreach (var request in held)
+                        DispatchHandoff(request);
+                }
+            };
+            onboarding.Activate();
         }
 
         // ---- Server configuration (startup + live settings apply) ----
@@ -455,10 +572,21 @@ namespace LlamaApp
         /// <summary>
         /// Acts on one handoff request: a model file loads through the
         /// "Open With" pipeline, shared text is delivered to the chat
-        /// overlay's composer, and no request re-opens the flyout.
+        /// overlay's composer, and no request re-opens the flyout. While the
+        /// onboarding window is open nothing is acted on: the request is
+        /// held (see <see cref="_onboardingDeferred"/>) and replayed through
+        /// this same method when the window closes, so a dispatch-driven
+        /// ensure/install never races the onboarding installer and server —
+        /// and no request is lost.
         /// </summary>
         private void DispatchHandoff(Common.HandoffRequest request)
         {
+            if (_onboarding is not null)
+            {
+                _onboardingDeferred.Add(request);
+                return;
+            }
+
             switch (request.Kind)
             {
                 case Common.HandoffKind.ModelPath:
