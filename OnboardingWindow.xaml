@@ -22,7 +22,7 @@
         <MicaBackdrop Kind="Base" />
     </Window.SystemBackdrop>
 
-    <Grid RowSpacing="0">
+    <Grid x:Name="RootGrid" RowSpacing="0">
         <Grid.Resources>
             <Style x:Key="CardBorder" TargetType="Border">
                 <Setter Property="CornerRadius" Value="8" />
@@ -57,8 +57,11 @@
             <StackPanel Orientation="Horizontal"
                         Spacing="8"
                         VerticalAlignment="Center">
+                <!-- The llama logo keeps a soft 2px margin so it optically
+                     clears the titlebar padding and the label. -->
                 <Image Source="{ThemeResource BrandLogoSource}"
                        Width="16" Height="16"
+                       Margin="2,0,2,0"
                        Stretch="Uniform"
                        VerticalAlignment="Center" />
                 <TextBlock Text="Llama"
@@ -72,16 +75,30 @@
         <!-- Body: exactly one page is visible at a time (the pages' visibility
              follows the ViewModel). ScrollViewer uses HorizontalScrollBar-
              Visibility=Disabled so long text wraps instead of overflowing. -->
-        <ScrollViewer Grid.Row="1"
+        <ScrollViewer x:Name="BodyScroller"
+                      Grid.Row="1"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled"
                       HorizontalScrollMode="Disabled">
-            <Grid Padding="32,16,32,8">
+            <!-- MinHeight anchors each page to the scroller's viewport: short
+                 content still fills the body, so the setup card's log row has
+                 real height to stretch into. -->
+            <Grid Padding="32,16,32,8"
+                  MinHeight="{Binding ViewportHeight, ElementName=BodyScroller}">
 
                 <!-- ============ Page 1: llama.cpp server setup ============ -->
-                <StackPanel Spacing="12"
-                            Visibility="{x:Bind ViewModel.ShowServerPage, Mode=OneWay}">
-                    <StackPanel Spacing="4" Margin="4,0,0,0">
+                <!-- Rows: intro (Auto), setup card (*), runtime recovery (Auto)
+                     — the star row gives the setup card's log region whatever
+                     height the page has left. -->
+                <Grid RowSpacing="12"
+                      Visibility="{x:Bind ViewModel.ShowServerPage, Mode=OneWay}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Spacing="4" Margin="4,0,0,0">
                         <TextBlock Text="Welcome to Llama"
                                    Style="{ThemeResource SubtitleTextBlockStyle}" />
                         <TextBlock Text="{x:Bind ViewModel.StatusText, Mode=OneWay}"
@@ -94,18 +111,35 @@
                     </StackPanel>
 
                     <!-- Live installer output: stdout and stderr lines as
-                         they arrive, indeterminate progress while it runs. -->
+                         they arrive, indeterminate progress while it runs.
+                         Header and log are grid rows, so the log region fills
+                         the setup container's available height and scrolls
+                         (and auto-scrolls) within it; the card itself is
+                         capped at the body viewport instead of a fixed
+                         height, so long logs can never push the page away. -->
                     <Border Style="{StaticResource CardBorder}"
+                            Grid.Row="1"
+                            VerticalAlignment="Stretch"
+                            MaxHeight="{Binding ViewportHeight, ElementName=BodyScroller}"
                             Visibility="{x:Bind ViewModel.ShowInstallLog, Mode=OneWay}">
-                        <StackPanel Spacing="10">
-                            <Grid ColumnSpacing="12">
+                        <Grid RowSpacing="10">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Grid Grid.Row="0" ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <Border Grid.Column="0" Style="{StaticResource IconTile}">
-                                    <ImageIcon Source="{ThemeResource BrandLogoSource}" />
+                                <Border x:Name="InstallerLogoTile" Grid.Column="0" Style="{StaticResource IconTile}">
+                                    <!-- The llama logo keeps a soft 8px inset
+                                         inside the 36px tile. -->
+                                    <Image Source="{ThemeResource BrandLogoSource}"
+                                           Width="20" Height="20"
+                                           Margin="8"
+                                           Stretch="Uniform" />
                                 </Border>
                                 <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="llama.cpp installer output"
@@ -122,13 +156,15 @@
                                               IsActive="{x:Bind ViewModel.ShowInstallProgress, Mode=OneWay}"
                                               Visibility="{x:Bind ViewModel.ShowInstallProgress, Mode=OneWay}" />
                             </Grid>
-                            <Border CornerRadius="4"
+                            <Border Grid.Row="1"
+                                    VerticalAlignment="Stretch"
+                                    CornerRadius="4"
                                     Padding="10,8"
                                     Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}">
                                 <!-- Auto-scrolls to the newest line (wired in
                                      the code-behind). -->
                                 <ScrollViewer x:Name="LogScroller"
-                                              MaxHeight="190"
+                                              VerticalAlignment="Stretch"
                                               VerticalScrollBarVisibility="Auto"
                                               HorizontalScrollBarVisibility="Auto">
                                     <ItemsControl ItemsSource="{x:Bind ViewModel.InstallLog}">
@@ -152,7 +188,7 @@
                                     </ItemsControl>
                                 </ScrollViewer>
                             </Border>
-                        </StackPanel>
+                        </Grid>
                     </Border>
 
                     <!-- Runtime recovery (nonzero first-attempt exit): the
@@ -161,6 +197,7 @@
                          when the output is unknown. Nothing here probes the
                          GPU. -->
                     <Border Style="{StaticResource CardBorder}"
+                            Grid.Row="2"
                             Visibility="{x:Bind ViewModel.ShowRuntimePanel, Mode=OneWay}">
                         <StackPanel Spacing="10">
                             <Grid ColumnSpacing="12">
@@ -209,13 +246,20 @@
                                                                Opacity="0.6"
                                                                TextWrapping="WrapWholeWords" />
                                                 </StackPanel>
-                                                <Button Grid.Column="1"
-                                                        Content="Download &amp; run installer"
-                                                        AutomationProperties.Name="{x:Bind DownloadButtonName}"
-                                                        IsEnabled="{x:Bind IsDownloadEnabled}"
-                                                        Tag="{x:Bind}"
-                                                        Click="InstallRuntime_Click"
-                                                        VerticalAlignment="Center" />
+                                                <StackPanel Grid.Column="1"
+                                                            Orientation="Horizontal"
+                                                            Spacing="8"
+                                                            VerticalAlignment="Center">
+                                                    <Button Content="Download &amp; run installer"
+                                                            AutomationProperties.Name="{x:Bind DownloadButtonName}"
+                                                            IsEnabled="{x:Bind IsDownloadEnabled}"
+                                                            Tag="{x:Bind}"
+                                                            Click="InstallRuntime_Click" />
+                                                    <Button Content="Open download page"
+                                                            AutomationProperties.Name="{x:Bind DownloadPageButtonName}"
+                                                            Tag="{x:Bind}"
+                                                            Click="OpenDownloadPage_Click" />
+                                                </StackPanel>
                                             </Grid>
                                         </Border>
                                     </DataTemplate>
@@ -241,7 +285,7 @@
                                        TextWrapping="WrapWholeWords" />
                         </StackPanel>
                     </Border>
-                </StackPanel>
+                </Grid>
 
                 <!-- ============ Page 2: starter model selection ============ -->
                 <StackPanel Spacing="12"
@@ -249,77 +293,157 @@
                     <StackPanel Spacing="4" Margin="4,0,0,0">
                         <TextBlock Text="Choose your first model"
                                    Style="{ThemeResource SubtitleTextBlockStyle}" />
-                        <TextBlock Text="{x:Bind ViewModel.StatusText, Mode=OneWay}"
-                                   FontSize="14"
-                                   FontWeight="SemiBold" />
                         <TextBlock Text="{x:Bind ViewModel.DetailText, Mode=OneWay}"
                                    FontSize="12"
                                    Opacity="0.6"
                                    TextWrapping="WrapWholeWords" />
                     </StackPanel>
 
-                    <!-- The curated starter cards from the model catalog.
-                         VariableSizedWrapGrid is the supported wrapping items
-                         panel for a plain ItemsControl (WrapPanel is still an
-                         experimental Windows App SDK API): one horizontal row
-                         while the window is wide enough, extra rows at the
-                         clamped narrow widths, which the outer vertical
-                         scroller keeps reachable. The panel has no spacing
-                         property and sizes cells uniformly from the first
-                         card, so the 12px gaps are trailing margins on the
-                         cards themselves. -->
-                    <ItemsControl ItemsSource="{x:Bind ViewModel.Cards, Mode=OneWay}"
-                                  Visibility="{x:Bind ViewModel.ShowCards, Mode=OneWay}">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <VariableSizedWrapGrid Orientation="Horizontal"
-                                                       HorizontalChildrenAlignment="Left"
-                                                       VerticalChildrenAlignment="Top" />
-                            </ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate x:DataType="cards:OnboardingModelCard">
-                                <Border Width="200" Margin="0,0,12,12" Style="{StaticResource CardBorder}">
-                                    <StackPanel Spacing="10">
-                                        <StackPanel Spacing="2">
-                                            <TextBlock Text="{x:Bind Name}"
-                                                       FontSize="15"
-                                                       FontWeight="SemiBold"
-                                                       TextWrapping="WrapWholeWords" />
-                                            <TextBlock Text="{x:Bind Description}"
-                                                       FontSize="12"
-                                                       Opacity="0.6"
-                                                       TextWrapping="WrapWholeWords"
-                                                       MaxLines="3"
-                                                       MinHeight="42"
-                                                       TextTrimming="CharacterEllipsis" />
-                                        </StackPanel>
-                                        <Grid ColumnSpacing="8">
+                    <!-- The curated starter cards from the model catalog. -->
+                    <!-- A real Grid centers the visible cards, not layout cells
+                         with trailing margins. Star columns shrink on narrow
+                         screens; MaxWidth keeps the normal 2x2 presentation
+                         centered without any screen-specific margin math. -->
+                    <Grid HorizontalAlignment="Center"
+                          MaxWidth="864"
+                          ColumnSpacing="12"
+                          RowSpacing="12"
+                          Visibility="{x:Bind ViewModel.ShowCards, Mode=OneWay}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid.Resources>
+                            <DataTemplate x:Key="ModelCardTemplate" x:DataType="cards:OnboardingModelCard">
+                                <Border HorizontalAlignment="Stretch"
+                                        Padding="14,12"
+                                        CornerRadius="12"
+                                        Style="{StaticResource CardBorder}">
+                                    <Grid RowSpacing="6">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+
+                                        <Grid Grid.Row="0" ColumnSpacing="10">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="*" />
                                             </Grid.ColumnDefinitions>
-                                            <StackPanel Grid.Column="0" Spacing="4">
-                                                <TextBlock Text="Parameters" FontSize="11" Opacity="0.5" />
-                                                <TextBlock Text="Size" FontSize="11" Opacity="0.5" />
-                                                <TextBlock Text="Quantization" FontSize="11" Opacity="0.5" />
-                                            </StackPanel>
-                                            <StackPanel Grid.Column="1" Spacing="4">
-                                                <TextBlock Text="{x:Bind Parameters}" FontSize="11" />
-                                                <TextBlock Text="{x:Bind Size}" FontSize="11" />
-                                                <TextBlock Text="{x:Bind Quant}" FontSize="11" FontWeight="SemiBold" />
+                                            <Border Width="36" Height="36"
+                                                    CornerRadius="8"
+                                                    Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}">
+                                                <Image Source="{x:Bind Logo}"
+                                                       Width="24" Height="24"
+                                                       Margin="6"
+                                                       Stretch="Uniform" />
+                                            </Border>
+                                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                                <TextBlock Text="{x:Bind Brand}"
+                                                           FontSize="11"
+                                                           Opacity="0.5"
+                                                           TextWrapping="NoWrap"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{x:Bind Name}"
+                                                           FontSize="15"
+                                                           FontWeight="SemiBold"
+                                                           TextWrapping="NoWrap"
+                                                           TextTrimming="CharacterEllipsis" />
                                             </StackPanel>
                                         </Grid>
-                                        <Button Content="Download &amp; load"
+
+                                        <TextBlock Grid.Row="1"
+                                                   Text="{x:Bind Description}"
+                                                   FontSize="12"
+                                                   Opacity="0.6"
+                                                   TextWrapping="WrapWholeWords"
+                                                   MaxLines="2"
+                                                   MinHeight="32"
+                                                   TextTrimming="CharacterEllipsis" />
+
+                                        <Grid Grid.Row="2"
+                                              ColumnSpacing="8"
+                                              RowSpacing="4">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Grid.Row="0" Grid.Column="0"
+                                                       Text="Parameters" FontSize="11" Opacity="0.5" />
+                                            <TextBlock Grid.Row="0" Grid.Column="1"
+                                                       Text="{x:Bind Parameters}" FontSize="11" />
+                                            <TextBlock Grid.Row="1" Grid.Column="0"
+                                                       Text="Size" FontSize="11" Opacity="0.5" />
+                                            <TextBlock Grid.Row="1" Grid.Column="1"
+                                                       Text="{x:Bind Size}" FontSize="11" />
+                                            <TextBlock Grid.Row="2" Grid.Column="0"
+                                                       Text="Quantization" FontSize="11" Opacity="0.5"
+                                                       VerticalAlignment="Center" />
+                                            <Border Grid.Row="2" Grid.Column="1"
+                                                    HorizontalAlignment="Left"
+                                                    Padding="8,1"
+                                                    CornerRadius="4"
+                                                    Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                                    BorderThickness="1">
+                                                <TextBlock Text="{x:Bind Quant}"
+                                                           FontSize="11"
+                                                           FontWeight="SemiBold" />
+                                            </Border>
+                                        </Grid>
+
+                                        <Button Grid.Row="4"
+                                                Style="{ThemeResource AccentButtonStyle}"
                                                 AutomationProperties.Name="{x:Bind DownloadButtonName}"
                                                 Tag="{x:Bind}"
                                                 Click="SelectCard_Click"
-                                                HorizontalAlignment="Stretch" />
-                                    </StackPanel>
+                                                HorizontalAlignment="Stretch"
+                                                MinHeight="30">
+                                            <StackPanel Orientation="Horizontal"
+                                                        Spacing="6"
+                                                        HorizontalAlignment="Center">
+                                                <FontIcon Glyph="&#xE896;" FontSize="14" />
+                                                <TextBlock Text="Download &amp; load" />
+                                            </StackPanel>
+                                        </Button>
+                                    </Grid>
                                 </Border>
                             </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                        </Grid.Resources>
+
+                        <ContentControl Grid.Row="0" Grid.Column="0"
+                                        Content="{x:Bind ViewModel.Card0, Mode=OneWay}"
+                                        ContentTemplate="{StaticResource ModelCardTemplate}"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="{x:Bind ViewModel.HasCard0, Mode=OneWay}" />
+                        <ContentControl Grid.Row="0" Grid.Column="1"
+                                        Content="{x:Bind ViewModel.Card1, Mode=OneWay}"
+                                        ContentTemplate="{StaticResource ModelCardTemplate}"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="{x:Bind ViewModel.HasCard1, Mode=OneWay}" />
+                        <ContentControl Grid.Row="1" Grid.Column="0"
+                                        Content="{x:Bind ViewModel.Card2, Mode=OneWay}"
+                                        ContentTemplate="{StaticResource ModelCardTemplate}"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="{x:Bind ViewModel.HasCard2, Mode=OneWay}" />
+                        <ContentControl Grid.Row="1" Grid.Column="1"
+                                        Content="{x:Bind ViewModel.Card3, Mode=OneWay}"
+                                        ContentTemplate="{StaticResource ModelCardTemplate}"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="{x:Bind ViewModel.HasCard3, Mode=OneWay}" />
+                    </Grid>
 
                     <!-- While the model downloads/loads: the packaged overlay
                          GIF plus concise Alt+Space/Esc guidance, and the
@@ -409,38 +533,6 @@
         <StackPanel Grid.Row="3"
                     Spacing="10"
                     Padding="24,12,24,16">
-            <!-- Every failure lands here: headline (with the real exit code
-                 for install failures) plus the retained details. -->
-            <Border Style="{StaticResource CardBorder}"
-                    Visibility="{x:Bind ViewModel.HasError, Mode=OneWay}">
-                <Grid ColumnSpacing="12">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <Border Grid.Column="0" Style="{StaticResource IconTile}">
-                        <FontIcon Glyph="&#xE783;"
-                                  FontSize="16"
-                                  Foreground="White"
-                                  HorizontalAlignment="Center"
-                                  VerticalAlignment="Center" />
-                    </Border>
-                    <StackPanel Grid.Column="1" Spacing="2">
-                        <TextBlock Text="{x:Bind ViewModel.ErrorTitle, Mode=OneWay}"
-                                   FontSize="12"
-                                   FontWeight="SemiBold"
-                                   Foreground="#F85149" />
-                        <ScrollViewer MaxHeight="120"
-                                      VerticalScrollBarVisibility="Auto"
-                                      HorizontalScrollBarVisibility="Disabled">
-                            <TextBlock Text="{x:Bind ViewModel.ErrorText, Mode=OneWay}"
-                                       FontSize="12"
-                                       Opacity="0.75"
-                                       TextWrapping="WrapWholeWords" />
-                        </ScrollViewer>
-                    </StackPanel>
-                </Grid>
-            </Border>
             <StackPanel Orientation="Horizontal"
                         Spacing="8"
                         HorizontalAlignment="Right">

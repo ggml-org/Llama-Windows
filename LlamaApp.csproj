@@ -21,6 +21,16 @@
              framework packages. -->
         <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
 
+        <!-- The native apphost performs this initialization automatically, but
+             DLL-based debugger hosts (dotnet LlamaApp.dll) bypass that path and
+             otherwise fail before App() with REGDB_E_CLASSNOTREG in
+             Microsoft.UI.Xaml.Application.Start. Enable both explicitly so
+             Visual Studio's DLL launch mode initializes Windows App Runtime and
+             registration-free WinRT activation just like the apphost. These are
+             Debug-only: the Release apphost performs its own initialization. -->
+        <WindowsAppSdkBootstrapInitialize Condition="'$(Configuration)' == 'Debug'">true</WindowsAppSdkBootstrapInitialize>
+        <WindowsAppSdkUndockedRegFreeWinRTInitialize Condition="'$(Configuration)' == 'Debug'">true</WindowsAppSdkUndockedRegFreeWinRTInitialize>
+
         <!-- Project Options -->
         <Nullable>enable</Nullable>
         <LangVersion>latest</LangVersion>

@@ -8,7 +8,9 @@ namespace LlamaApp.LlamaCpp.Tests;
 /// <summary>
 /// The onboarding installer surface: the child-environment mapping of
 /// <see cref="InstallAttemptOptions"/> (strict first attempt vs. fallback
-/// retry), installer-output classification and architecture-specific runtime
+/// retry), installer-output classification, vendor download-page URL
+/// resolution (<see cref="InstallRuntimeGuidance.DownloadPageFor(RuntimeVendor, string?)"/>),
+/// and architecture-specific runtime
 /// installer URLs (<see cref="InstallRuntimeGuidance"/>), the pure download
 /// helpers of <see cref="RuntimeInstaller"/> and
 /// <see cref="InstallOutputCapture"/>, and the install-attempt lifecycle of
@@ -83,6 +85,8 @@ public sealed class OnboardingInstallerTests : IDisposable
     // ---- Installer-output classification ----
 
     [Theory]
+    [InlineData("NVIDIA GPU detected", RuntimeVendor.Nvidia)]
+    [InlineData("AMD GPU detected", RuntimeVendor.Amd)]
     [InlineData("ggml_cuda_init: CUDA runtime not found", RuntimeVendor.Nvidia)]
     [InlineData("CUDA_GetDeviceCount failed: driver version is insufficient", RuntimeVendor.Nvidia)]
     [InlineData("nvidia-smi not found; a CUDA-capable device is present", RuntimeVendor.Nvidia)]
@@ -93,6 +97,8 @@ public sealed class OnboardingInstallerTests : IDisposable
         => Assert.Equal(expected, InstallRuntimeGuidance.ClassifyOutput(output));
 
     [Theory]
+    [InlineData("GPU detected", RuntimeVendor.Unknown)]
+    [InlineData("warning: no GPU detected", RuntimeVendor.Unknown)]
     [InlineData("no CUDA or HIP runtime found; GPU acceleration disabled", RuntimeVendor.Unknown)]
     [InlineData("installed llama to the user PATH", RuntimeVendor.Unknown)]
     [InlineData("", RuntimeVendor.Unknown)]
@@ -110,6 +116,120 @@ public sealed class OnboardingInstallerTests : IDisposable
         Assert.Equal(RuntimeVendor.Amd, InstallRuntimeGuidance.ClassifyOutput("hipErrorNoBinaryForGpu"));
         Assert.Equal(RuntimeVendor.Unknown, InstallRuntimeGuidance.ClassifyOutput("x86_64 windows_amd64 shipped"));
     }
+
+    // ---- Vendor download-page URL resolution ----
+
+    [Theory]
+    [InlineData(RuntimeVendor.Nvidia, "NVIDIA GPU detected\nGet CUDA from https://developer.nvidia.com/cuda-downloads.",
+        "https://developer.nvidia.com/cuda-downloads")]
+    [InlineData(RuntimeVendor.Nvidia, "see (https://www.nvidia.com/en-us/driver), then reboot",
+        "https://www.nvidia.com/en-us/driver")]
+    [InlineData(RuntimeVendor.Amd, "AMD GPU detected; installer: https://www.amd.com/en/developer/resources/rocm-hub.html",
+        "https://www.amd.com/en/developer/resources/rocm-hub.html")]
+    [InlineData(RuntimeVendor.Amd, "docs at https://rocm.docs.amd.com/en/latest",
+        "https://rocm.docs.amd.com/en/latest")]
+    public void DownloadPage_Takes_The_Vendor_Url_From_The_Output(RuntimeVendor vendor, string output, string expected)
+        => Assert.Equal(expected, InstallRuntimeGuidance.DownloadPageFor(vendor, output).AbsoluteUri);
+
+    [Fact]
+    public void DownloadPage_Matches_Vendor_Hosts_Case_Insensitively()
+    {
+        var uri = InstallRuntimeGuidance.DownloadPageFor(
+            RuntimeVendor.Nvidia, "NVIDIA GPU detected: HTTPS://DEVELOPER.NVIDIA.COM/cuda-downloads");
+
+        Assert.Equal("developer.nvidia.com", uri.Host);
+        Assert.Equal("https", uri.Scheme);
+    }
+
+    [Fact]
+    public void DownloadPage_Takes_The_First_Allowlisted_Url()
+    {
+        var uri = InstallRuntimeGuidance.DownloadPageFor(
+            RuntimeVendor.Nvidia,
+            "hostile https://evil.example/1 https://www.nvidia.com/en-us/driver https://developer.nvidia.com/cuda-downloads");
+
+        Assert.Equal("https://www.nvidia.com/en-us/driver", uri.AbsoluteUri);
+    }
+
+    [Theory]
+    [InlineData(RuntimeVendor.Nvidia, null)]
+    [InlineData(RuntimeVendor.Nvidia, "NVIDIA GPU detected")]
+    [InlineData(RuntimeVendor.Nvidia, "download failed (exit code 1)")]
+    [InlineData(RuntimeVendor.Amd, null)]
+    [InlineData(RuntimeVendor.Amd, "AMD GPU detected")]
+    public void DownloadPage_Falls_Back_To_The_Vendor_Default(RuntimeVendor vendor, string? output)
+    {
+        var expected = vendor == RuntimeVendor.Amd
+            ? InstallRuntimeGuidance.AmdHipEulaUrl
+            : InstallRuntimeGuidance.NvidiaDownloadPageUrl;
+
+        Assert.Equal(expected, InstallRuntimeGuidance.DownloadPageFor(vendor, output).AbsoluteUri);
+    }
+
+    [Theory]
+    [InlineData(RuntimeVendor.Nvidia, "download https://nvidia.com.evil.example/cuda")]
+    [InlineData(RuntimeVendor.Nvidia, "download https://evil.example/nvidia.com/cuda")]
+    [InlineData(RuntimeVendor.Nvidia, "see https://evil.example/?next=https://developer.nvidia.com/cuda-downloads")]
+    [InlineData(RuntimeVendor.Nvidia, "run javascript:alert(1) or ftp://developer.nvidia.com/cuda")]
+    [InlineData(RuntimeVendor.Nvidia, "AMD GPU detected https://www.amd.com/en/developer/resources/rocm-hub")]
+    [InlineData(RuntimeVendor.Amd, "get https://notamd.com/rocm-hub")]
+    [InlineData(RuntimeVendor.Amd, "mirror: http://amd.com.evil.example/rocm")]
+    public void DownloadPage_Rejects_Hostile_Urls_And_Other_Vendors(RuntimeVendor vendor, string output)
+    {
+        var expected = vendor == RuntimeVendor.Amd
+            ? InstallRuntimeGuidance.AmdHipEulaUrl
+            : InstallRuntimeGuidance.NvidiaDownloadPageUrl;
+
+        Assert.Equal(expected, InstallRuntimeGuidance.DownloadPageFor(vendor, output).AbsoluteUri);
+    }
+
+    [Fact]
+    public void DownloadPage_For_Unknown_Accepts_Either_Vendor_And_Falls_Back()
+    {
+        Assert.Equal("https://rocm.docs.amd.com/en/latest",
+            InstallRuntimeGuidance.DownloadPageFor(RuntimeVendor.Unknown, "see https://rocm.docs.amd.com/en/latest").AbsoluteUri);
+        Assert.Equal(InstallRuntimeGuidance.NvidiaDownloadPageUrl,
+            InstallRuntimeGuidance.DownloadPageFor(RuntimeVendor.Unknown, "no hint").AbsoluteUri);
+    }
+
+    [Fact]
+    public void LatestNvidiaParser_Selects_The_Newest_Official_Release_For_X64()
+    {
+        const string html = """
+            https://developer.download.nvidia.com/compute/cuda/13.4.0/network_installers/cuda_13.4.0_windows_x86_64_network.exe
+            https://developer.download.nvidia.com/compute/cuda/13.5.1/network_installers/cuda_13.5.1_windows_x86_64_network.exe
+            https://developer.download.nvidia.com/compute/cuda/13.5.1/network_installers/cuda_13.5.1_windows_arm64_network.exe
+            """;
+
+        var option = InstallRuntimeGuidance.ParseLatestNvidiaInstaller(html, Architecture.X64);
+
+        Assert.NotNull(option);
+        Assert.Equal(
+            "https://developer.download.nvidia.com/compute/cuda/13.5.1/network_installers/cuda_13.5.1_windows_x86_64_network.exe",
+            option.DownloadUrl!.AbsoluteUri);
+        Assert.DoesNotContain("13.5.1", option.Message);
+    }
+
+    [Fact]
+    public void LatestNvidiaParser_Selects_The_Arm64_Installer()
+    {
+        const string html = """
+            https://developer.download.nvidia.com/compute/cuda/13.5.1/network_installers/cuda_13.5.1_windows_x86_64_network.exe
+            https://developer.download.nvidia.com/compute/cuda/13.5.1/network_installers/cuda_13.5.1_windows_arm64_network.exe
+            """;
+
+        var option = InstallRuntimeGuidance.ParseLatestNvidiaInstaller(html, Architecture.Arm64);
+
+        Assert.NotNull(option);
+        Assert.Equal(
+            "https://developer.download.nvidia.com/compute/cuda/13.5.1/network_installers/cuda_13.5.1_windows_arm64_network.exe",
+            option.DownloadUrl!.AbsoluteUri);
+    }
+
+    [Fact]
+    public void LatestNvidiaParser_ReturnsNull_When_No_Official_Installer_Is_Present()
+        => Assert.Null(InstallRuntimeGuidance.ParseLatestNvidiaInstaller(
+            "https://example.com/not-an-installer", Architecture.X64));
 
     // ---- Architecture-specific URL/support decisions ----
 
@@ -247,6 +367,200 @@ public sealed class OnboardingInstallerTests : IDisposable
 
         Assert.True(line.IsError);
         Assert.True(trailing!.IsError);
+    }
+
+    // ---- CLIXML filtering ----
+
+    /// <summary>Captures one stream fed in <paramref name="chunks"/>, returning
+    /// the final filtered text, the reported line texts (trailing partial line
+    /// included), and the raw text.</summary>
+    private static (string Text, string[] Lines, string RawText) CaptureByChunks(bool isError, params string[] chunks)
+    {
+        var capture = new InstallOutputCapture(isError);
+        var lines = new List<InstallOutput>();
+        foreach (var chunk in chunks) lines.AddRange(capture.Append(chunk));
+        if (capture.Flush() is { } trailing) lines.Add(trailing);
+        return (capture.Text, lines.Select(l => l.Text).ToArray(), capture.RawText);
+    }
+
+    [Fact]
+    public void OutputCapture_Drops_The_Clixml_Block_And_Keeps_The_Messages_Around_It()
+    {
+        var capture = new InstallOutputCapture(isError: true);
+
+        var lines = capture.Append(
+            "download ok\r\n" +
+            "#< CLIXML\r\n" +
+            "<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">" +
+            "<Obj S=\"error\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.ErrorRecord</T></TN>" +
+            "<ToString>remote server failed</ToString></Obj></Objs>\r\n" +
+            "REQUIRE_RUNTIME is set, not falling back to another backend.\r\n");
+
+        // Only the marker line and the <Objs> element (delimiters included)
+        // are skipped — the messages around them survive untouched.
+        Assert.Equal(new[] { "download ok", "REQUIRE_RUNTIME is set, not falling back to another backend." },
+            lines.Select(l => l.Text));
+        Assert.Equal(
+            "download ok\r\nREQUIRE_RUNTIME is set, not falling back to another backend.\r\n",
+            capture.Text);
+
+        // Diagnostics lose nothing: the raw capture is character-for-character.
+        Assert.DoesNotContain("CLIXML", capture.Text);
+        Assert.Contains("#< CLIXML", capture.RawText);
+        Assert.Contains("remote server failed", capture.RawText);
+    }
+
+    [Fact]
+    public void OutputCapture_Drops_Multiple_Clixml_Blocks_But_Only_The_Blocks()
+    {
+        var capture = new InstallOutputCapture(isError: false);
+
+        var lines = capture.Append(
+            "before\n" +
+            "#< CLIXML\n<Objs Version=\"1.1.0.1\"><Obj S=\"error\">first</Obj></Objs>\n" +
+            "middle\n" +
+            "<Objs Version=\"1.1.0.1\"><Obj S=\"error\">second</Obj></Objs>\n" +
+            "after\n");
+
+        Assert.Equal(new[] { "before", "middle", "after" }, lines.Select(l => l.Text));
+        Assert.Equal("before\nmiddle\nafter\n", capture.Text);
+    }
+
+    [Fact]
+    public void OutputCapture_Matches_Clixml_Delimiters_Split_Across_Chunks()
+    {
+        // The pump's reads cut the stream wherever they like — here the
+        // marker, the <Objs> open and the </Objs> close are all split
+        // mid-delimiter.
+        var capture = new InstallOutputCapture(isError: true);
+        var lines = new List<InstallOutput>();
+        foreach (var fragment in new[] { "pre\n#<", " C", "LIXML\r", "\n<Ob", "js V=\"1\"><X>da", "ta</Ob", "js>\r\npost\n" })
+            lines.AddRange(capture.Append(fragment));
+
+        Assert.Equal(new[] { "pre", "post" }, lines.Select(l => l.Text));
+        Assert.Equal("pre\npost\n", capture.Text);
+        Assert.Equal("pre\n#< CLIXML\r\n<Objs V=\"1\"><X>data</Objs>\r\npost\n", capture.RawText);
+    }
+
+    [Fact]
+    public void OutputCapture_Filtering_Does_Not_Depend_On_The_Chunk_Boundaries()
+    {
+        // Blocks with and without a marker, a block mid-line joining the text
+        // around it, a marker-looking ordinary line, and a "#< CLIXML" that is
+        // not at a line start (so not a marker).
+        const string raw =
+            "a\r\n#< CLIXML\r\n<Objs V=\"1\"><Obj>err</Obj></Objs>\r\n" +
+            "b<Objs></Objs>c\n#< CLIXML-ish note\n<Obj>keep</Obj>#< CLIXML";
+
+        var (text, lines, rawText) = CaptureByChunks(isError: true, raw);
+        Assert.Equal("a\r\nbc\n#< CLIXML-ish note\n<Obj>keep</Obj>#< CLIXML", text);
+        Assert.Equal(new[] { "a", "bc", "#< CLIXML-ish note", "<Obj>keep</Obj>#< CLIXML" }, lines);
+        Assert.Equal(raw, rawText);
+
+        // Every two-way split — including inside "#< CLIXML", "<Objs" and
+        // "</Objs>" — and a feed of one character at a time must agree.
+        for (var split = 1; split < raw.Length; split++)
+        {
+            var (t, l, _) = CaptureByChunks(isError: true, raw[..split], raw[split..]);
+            Assert.Equal(text, t);
+            Assert.Equal(lines, l);
+        }
+        var (charText, charLines, _) = CaptureByChunks(isError: true, raw.Select(c => c.ToString()).ToArray());
+        Assert.Equal(text, charText);
+        Assert.Equal(lines, charLines);
+    }
+
+    [Fact]
+    public void OutputCapture_Drops_An_Unterminated_Clixml_Block_At_End_Of_Stream()
+    {
+        var capture = new InstallOutputCapture(isError: true);
+
+        var lines = capture.Append("done\n#< CLIXML\n<Objs Version=\"1.1.0.1\"><Obj S=\"error\">trunc");
+        lines.AddRange(capture.Append("ated"));
+        var trailing = capture.Flush();
+
+        // The block never closed — everything from "<Objs" on is CLIXML and
+        // goes; the raw capture keeps the cut payload for diagnostics.
+        Assert.Equal(new[] { "done" }, lines.Select(l => l.Text));
+        Assert.Null(trailing);
+        Assert.Equal("done\n", capture.Text);
+        Assert.Contains("<Obj S=\"error\">truncated", capture.RawText);
+    }
+
+    [Fact]
+    public void OutputCapture_Keeps_A_Delimiter_That_Never_Completed_As_Ordinary_Text()
+    {
+        var partial = new InstallOutputCapture(isError: false);
+        partial.Append("prefix\n#< CLI");
+        var trailing = partial.Flush();
+
+        // "#< CLI" could still have become the marker — cut here it is just
+        // text, reported exactly like any trailing partial line.
+        Assert.Equal("#< CLI", trailing!.Text);
+        Assert.Equal("prefix\n#< CLI", partial.Text);
+
+        var open = new InstallOutputCapture(isError: false);
+        open.Append("tail<Obj");
+        Assert.Equal("tail<Obj", open.Flush()!.Text);
+
+        // A complete marker with the stream cut right behind it is still a
+        // marker (its block is simply missing) — dropped, while the raw
+        // capture keeps it.
+        var marker = new InstallOutputCapture(isError: false);
+        marker.Append("x\n#< CLIXML");
+        Assert.Null(marker.Flush());
+        Assert.Equal("x\n", marker.Text);
+        Assert.Equal("x\n#< CLIXML", marker.RawText);
+    }
+
+    [Fact]
+    public void OutputCapture_Keeps_Ordinary_Xml_Looking_And_Plain_Messages()
+    {
+        var capture = new InstallOutputCapture(isError: true);
+
+        var lines = capture.Append(
+            "REQUIRE_RUNTIME is set, not falling back to another backend.\n" +
+            "<Objects>not the CLIXML root</Objects>\n" +
+            "<Obj S=\"warning\">also not the root</Obj>\n" +
+            "</Objs>\n" +
+            "<?xml version=\"1.0\"?>\n" +
+            "compare a < b and keep <docs> intact\n");
+
+        // Only "<Objs …> … </Objs>" pairs are blocks; look-alikes and plain
+        // words are never touched.
+        Assert.Equal(new[]
+        {
+            "REQUIRE_RUNTIME is set, not falling back to another backend.",
+            "<Objects>not the CLIXML root</Objects>",
+            "<Obj S=\"warning\">also not the root</Obj>",
+            "</Objs>",
+            "<?xml version=\"1.0\"?>",
+            "compare a < b and keep <docs> intact",
+        }, lines.Select(l => l.Text));
+        Assert.Equal(
+            "REQUIRE_RUNTIME is set, not falling back to another backend.\n" +
+            "<Objects>not the CLIXML root</Objects>\n" +
+            "<Obj S=\"warning\">also not the root</Obj>\n" +
+            "</Objs>\n" +
+            "<?xml version=\"1.0\"?>\n" +
+            "compare a < b and keep <docs> intact\n",
+            capture.Text);
+    }
+
+    [Fact]
+    public void OutputCapture_Preserves_Empty_Lines_Crlf_And_Trailing_Partial_Lines_Around_Clixml()
+    {
+        var capture = new InstallOutputCapture(isError: false);
+
+        var lines = capture.Append("a\r\n\r\n#< CLIXML\r\n<Objs><Obj/></Objs>\r\n\r\nb\r\ntrail");
+        var trailing = capture.Flush();
+
+        // The empty lines before and after the block survive and the trailing
+        // partial line still surfaces — while the block's own line goes away
+        // entirely instead of leaving a blank behind.
+        Assert.Equal(new[] { "a", "", "", "b" }, lines.Select(l => l.Text));
+        Assert.Equal("trail", trailing!.Text);
+        Assert.Equal("a\r\n\r\n\r\nb\r\ntrail", capture.Text);
     }
 
     // ---- RuntimeInstaller pure helpers ----
@@ -546,6 +860,24 @@ public sealed class OnboardingInstallerTests : IDisposable
         // pipe — retained in the capture and still flushed to the UI.
         Assert.Equal("partial resu", capture.Text);
         Assert.Equal(new[] { "partial resu" }, progress.Items.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task OutputPump_Reports_Filtered_Lines_And_Keeps_The_Raw_Clixml()
+    {
+        var capture = new InstallOutputCapture(isError: true);
+        var progress = new Recorder<InstallOutput>();
+
+        await LlamaManager.PumpOutputAsync(new StringReader(
+            "step one\r\n#< CLIXML\r\n<Objs Version=\"1.1.0.1\"><Obj S=\"error\">bad</Obj></Objs>\r\nstep two"),
+            capture, progress, CancellationToken.None);
+
+        // The UI's line stream never sees the CLIXML block; the raw capture
+        // keeps it in full.
+        Assert.Equal(new[] { "step one", "step two" }, progress.Items.Select(l => l.Text));
+        Assert.Equal("step one\r\nstep two", capture.Text);
+        Assert.Contains("bad", capture.RawText);
+        Assert.DoesNotContain("bad", capture.Text);
     }
 
     [Fact]

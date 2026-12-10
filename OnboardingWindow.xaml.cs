@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
+using Windows.UI;
 using WinRT.Interop;
 
 namespace LlamaApp.Views
@@ -20,8 +22,8 @@ namespace LlamaApp.Views
         // AppWindow sizes/positions are in PHYSICAL pixels, so the DIPs are
         // scaled by that monitor's DPI before Resize/Move (same rule as
         // SettingsWindow) and clamped to the work area so small screens fit.
-        private const int WindowWidthDips = 920;
-        private const int WindowHeightDips = 640;
+        private const int WindowWidthDips = 960;
+        private const int WindowHeightDips = 700;
 
         /// <summary>The flow this window presents; injected for tests.</summary>
         public OnboardingViewModel ViewModel { get; }
@@ -62,6 +64,22 @@ namespace LlamaApp.Views
             ViewModel.InstallLog.CollectionChanged += (_, _) =>
                 LogScroller.ChangeView(null, LogScroller.ScrollableHeight, null);
 
+            // Resolve brand images only on this real WinUI thread. The view
+            // model and its tests never construct WinRT image objects.
+            ViewModel.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(OnboardingViewModel.Cards))
+                    ResolveCardLogos();
+            };
+            ResolveCardLogos();
+
+            ViewModel.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(OnboardingViewModel.Stage))
+                    UpdateBackground();
+            };
+            UpdateBackground();
+
             // Closing the window cancels whatever is in flight — the
             // ViewModel owns the cancellation source and reports the
             // interruption as paused, never as a failure.
@@ -70,6 +88,29 @@ namespace LlamaApp.Views
             // Page 1 starts the setup itself: the first install attempt runs
             // with RequireRuntime (see OnboardingViewModel.StartSetupAsync).
             _ = ViewModel.StartSetupAsync();
+        }
+
+        private void UpdateBackground()
+        {
+            // Keep the app's Mica background. Only the installer logo tile
+            // changes to error red while the runtime is unresolved.
+            RootGrid.Background = null;
+            if (ViewModel.Stage is OnboardingStage.RuntimeRecovery
+                or OnboardingStage.DownloadingRuntime
+                or OnboardingStage.AwaitingRuntimeInstall)
+            {
+                InstallerLogoTile.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0xB9, 0x1C, 0x1C));
+            }
+            else
+            {
+                InstallerLogoTile.ClearValue(Border.BackgroundProperty);
+            }
+        }
+
+        private void ResolveCardLogos()
+        {
+            foreach (var card in ViewModel.Cards)
+                card.Logo ??= ModelItem.ResolveLogoOrGeneric(card.Brand);
         }
 
         private void Configure()
@@ -123,6 +164,12 @@ namespace LlamaApp.Views
         {
             if (sender is FrameworkElement { Tag: OnboardingRuntimeChoice choice })
                 _ = ViewModel.InstallRuntimeAsync(choice.Option);
+        }
+
+        private void OpenDownloadPage_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is FrameworkElement { Tag: OnboardingRuntimeChoice choice })
+                ViewModel.OpenDownloadPage(choice);
         }
 
         private void SelectCard_Click(object sender, RoutedEventArgs e)

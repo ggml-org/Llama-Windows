@@ -61,6 +61,14 @@ public class OnboardingPresentationTests
     }
 
     [Fact]
+    public void ForceFlag_ShowsOnboarding_EvenAfterCompletionOrWithHandoff()
+    {
+        Assert.True(OnboardingPresentation.ShouldShowOnboarding(
+            isFreshInstall: false, onboardingCompleted: true, hasStartupHandoff: true,
+            forceOnboarding: true));
+    }
+
+    [Fact]
     public void PendingStartupHandoff_SuppressesOnboarding()
     {
         // A pending second-instance request (Open With/share/deep link left

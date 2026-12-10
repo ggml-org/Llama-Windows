@@ -265,12 +265,17 @@ namespace LlamaApp
             // here so onboarding and a handoff-driven ensure/install can
             // never start together. Every other launch keeps the existing
             // startup.
+            // Test hook: LLAMA_FORCE_ONBOARDING=1 forces the real onboarding
+            // window even after completion. It never injects a fake host;
+            // installer, runtime, catalog, and model actions remain real.
+            var forceOnboarding = Environment.GetEnvironmentVariable("LLAMA_FORCE_ONBOARDING") == "1";
             var showOnboarding = OnboardingPresentation.ShouldShowOnboarding(
                 isFreshInstall: Settings.Current.FreshInstall,
                 onboardingCompleted: Settings.Current.OnboardingCompleted,
                 hasStartupHandoff: startupHandoff.Kind != Common.HandoffKind.None
                     || openModelFile is not null
-                    || pendingRequest.Kind != Common.HandoffKind.None);
+                    || pendingRequest.Kind != Common.HandoffKind.None,
+                forceOnboarding: forceOnboarding);
 
             // Toast notifications for background events (model loaded, download
             // failed) while the flyout is hidden. Clicking a toast re-opens the

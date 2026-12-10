@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using LlamaApp.Common;
 using LlamaApp.Llama;
 
@@ -6,8 +7,9 @@ namespace LlamaApp.Views;
 /// <summary>
 /// The operations the first-run onboarding needs from the app around it:
 /// one llama.cpp install attempt with full outcome reporting, starting the
-/// local server, the runtime-recovery download/launch, loading the curated
-/// starter cards, and downloading/loading one model. This is the seam that
+/// local server, the runtime-recovery download/launch and vendor download
+/// page, loading the curated starter cards, and downloading/loading one
+/// model. This is the seam that
 /// keeps <see cref="OnboardingViewModel"/> testable without WinUI, a process,
 /// or the network: the window plugs in <see cref="OnboardingHost"/> (the real
 /// APIs), tests plug in a fake.
@@ -38,6 +40,13 @@ public interface IOnboardingHost
     IReadOnlyList<RuntimeInstallerOption> RuntimeOptions(RuntimeVendor vendor);
 
     /// <summary>
+    /// Resolves runtime choices asynchronously, including NVIDIA's latest
+    /// official Windows network-installer metadata when available.
+    /// </summary>
+    Task<IReadOnlyList<RuntimeInstallerOption>> RuntimeOptionsAsync(
+        RuntimeVendor vendor, CancellationToken cancel);
+
+    /// <summary>
     /// Downloads and launches one runtime installer
     /// (<see cref="RuntimeInstaller.DownloadAndLaunchAsync"/>). A result of
     /// <see cref="RuntimeInstallOutcome.OpenedEulaInBrowser"/> means the
@@ -48,6 +57,14 @@ public interface IOnboardingHost
         RuntimeInstallerOption option,
         IProgress<RuntimeDownloadProgress>? progress,
         CancellationToken cancel);
+
+    /// <summary>
+    /// Opens the vendor's runtime download page in the user's default
+    /// browser — the recovery's manual alternative to downloading and
+    /// launching the installer here. False when the page could not be
+    /// opened.
+    /// </summary>
+    bool OpenRuntimeDownloadPage(Uri url);
 
     /// <summary>The curated starter cards from the remote catalog.</summary>
     Task<IReadOnlyList<OnboardingModelCard>> LoadModelCardsAsync(CancellationToken cancel);
@@ -83,11 +100,31 @@ public sealed class OnboardingHost : IOnboardingHost
     public IReadOnlyList<RuntimeInstallerOption> RuntimeOptions(RuntimeVendor vendor)
         => InstallRuntimeGuidance.Options(vendor);
 
+    public Task<IReadOnlyList<RuntimeInstallerOption>> RuntimeOptionsAsync(
+        RuntimeVendor vendor, CancellationToken cancel)
+        => InstallRuntimeGuidance.OptionsAsync(vendor, cancel);
+
     public Task<RuntimeInstallResult> DownloadRuntimeAsync(
         RuntimeInstallerOption option,
         IProgress<RuntimeDownloadProgress>? progress,
         CancellationToken cancel)
         => RuntimeInstaller.DownloadAndLaunchAsync(option, progress, cancel);
+
+    public bool OpenRuntimeDownloadPage(Uri url)
+    {
+        ArgumentNullException.ThrowIfNull(url);
+        try
+        {
+            // Shell-execute the URL: the user's default browser opens the
+            // vendor's page — the app neither renders nor downloads it.
+            Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true });
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public Task<IReadOnlyList<OnboardingModelCard>> LoadModelCardsAsync(CancellationToken cancel)
         => OnboardingModelCards.LoadAsync(cancel);

@@ -38,6 +38,7 @@ public static class OnboardingPresentation
     /// compatibility and no longer decides.</para>
     /// </summary>
     public static bool ShouldShowOnboarding(
-        bool isFreshInstall, bool onboardingCompleted, bool hasStartupHandoff)
-        => !onboardingCompleted && !hasStartupHandoff;
+        bool isFreshInstall, bool onboardingCompleted, bool hasStartupHandoff,
+        bool forceOnboarding = false)
+        => forceOnboarding || (!onboardingCompleted && !hasStartupHandoff);
 }

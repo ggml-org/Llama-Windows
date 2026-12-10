@@ -1,4 +1,5 @@
 using LlamaApp.HuggingFace;
+using Microsoft.UI.Xaml.Media;
 
 namespace LlamaApp;
 
@@ -37,6 +38,9 @@ public sealed record OnboardingModelCard
 
     /// <summary>Brand/publisher label, e.g. "Liquid AI" (drives the logo).</summary>
     public required string Brand { get; init; }
+
+    /// <summary>Organization logo from the app's existing brand-asset resolver.</summary>
+    public ImageSource? Logo { get; set; }
 
     /// <summary>License label from the catalog, e.g. "Apache 2.0".</summary>
     public required string License { get; init; }

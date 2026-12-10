@@ -21,7 +21,9 @@ namespace LlamaApp.Tests;
 /// the model page downloads the card's
 /// quant-qualified id with byte progress, loads it, and reports download/load
 /// failures honestly; cancellation is a pause, never a failure; double-taps
-/// are refused.
+/// are refused; and the "Open download page" action opens the guidance's
+/// vendor page for the clicked choice from the retained streams, refusing
+/// every state but the runtime recovery.
 /// </summary>
 public sealed class OnboardingViewModelTests
 {
@@ -838,6 +840,150 @@ public sealed class OnboardingViewModelTests
         Assert.Equal(OnboardingStage.ChoosingModel, vm.Stage);
     }
 
+    // ---- Runtime recovery: the "Open download page" action ----
+
+    [Fact]
+    public async Task OpenDownloadPage_OpensTheVendorUrlNamedInTheRetainedStreams()
+    {
+        var host = new FakeHost
+        {
+            // The vendor's download URL is named in STDERR only, and the
+            // failure message (which the guidance must never see) names no
+            // page: the page is chosen from the retained stdout+stderr.
+            Install = (options, _) => Task.FromResult(InstallExit(
+                options, 4,
+                "ggml_cuda_init: CUDA driver missing",
+                "get the CUDA runtime from\nhttps://developer.nvidia.com/cuda-12-9-download",
+                failure: "install.ps1 exited with code 4")),
+        };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        var choice = Assert.Single(vm.RuntimeChoices);
+        vm.OpenDownloadPage(choice);
+
+        Assert.Equal(new Uri("https://developer.nvidia.com/cuda-12-9-download"),
+            Assert.Single(host.OpenedDownloadPages));
+    }
+
+    [Fact]
+    public async Task OpenDownloadPage_TakesTheVendorFromTheClickedChoice()
+    {
+        var host = new FakeHost
+        {
+            // Unknown output offers both vendors' choices, and the output
+            // names no page of its own: each button opens ITS vendor's own
+            // download page.
+            Install = (options, _) => Task.FromResult(InstallExit(options, 3, "plain output", "plain failure")),
+        };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        vm.OpenDownloadPage(vm.RuntimeChoices.Single(c => c.Option.Vendor == RuntimeVendor.Nvidia));
+        vm.OpenDownloadPage(vm.RuntimeChoices.Single(c => c.Option.Vendor == RuntimeVendor.Amd));
+
+        Assert.Equal(2, host.OpenedDownloadPages.Count);
+        Assert.Equal(new Uri(InstallRuntimeGuidance.NvidiaDownloadPageUrl), host.OpenedDownloadPages[0]);
+        Assert.Equal(new Uri(InstallRuntimeGuidance.AmdHipEulaUrl), host.OpenedDownloadPages[1]);
+    }
+
+    [Fact]
+    public async Task OpenDownloadPage_HostFailure_IsAVisibleError_NamingThePage()
+    {
+        var host = new FakeHost
+        {
+            Install = (options, _) => Task.FromResult(InstallExit(options, 4, "", "cuda runtime missing")),
+            OpenDownloadPageResult = false,
+        };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        vm.OpenDownloadPage(Assert.Single(vm.RuntimeChoices));
+
+        // The host was asked (and refused) and the failure is visible — with
+        // the page named so the user can open it themselves. Nothing moves.
+        Assert.Single(host.OpenedDownloadPages);
+        Assert.True(vm.HasError);
+        Assert.Contains("download page", vm.ErrorTitle);
+        Assert.Contains(InstallRuntimeGuidance.NvidiaDownloadPageUrl, vm.ErrorText);
+        Assert.Equal(OnboardingStage.RuntimeRecovery, vm.Stage);
+    }
+
+    [Fact]
+    public async Task OpenDownloadPage_IsAvailableInAwaitingRuntimeInstall_FromStdoutToo()
+    {
+        var host = new FakeHost
+        {
+            // The URL is in STDOUT this time — both streams are retained,
+            // and again nothing but the streams.
+            Install = (options, _) => Task.FromResult(InstallExit(
+                options, 4,
+                "first download https://developer.nvidia.com/cuda-12-9-download",
+                "cuda runtime missing",
+                failure: "install.ps1 exited with code 4")),
+        };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+        var choice = Assert.Single(vm.RuntimeChoices);
+        await vm.InstallRuntimeAsync(choice.Option);
+        Assert.Equal(OnboardingStage.AwaitingRuntimeInstall, vm.Stage);
+
+        vm.OpenDownloadPage(choice);
+
+        Assert.Equal(new Uri("https://developer.nvidia.com/cuda-12-9-download"),
+            Assert.Single(host.OpenedDownloadPages));
+    }
+
+    [Fact]
+    public async Task OpenDownloadPage_IsRefusedWhileARuntimeDownloadRuns()
+    {
+        var host = new FakeHost
+        {
+            Install = (options, _) => Task.FromResult(InstallExit(options, 4, "", "cuda runtime missing")),
+        };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+        var choice = Assert.Single(vm.RuntimeChoices);
+
+        var gate = new TaskCompletionSource<RuntimeInstallResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Runtime = (_, _) => gate.Task;
+        var download = vm.InstallRuntimeAsync(choice.Option);
+        Assert.Equal(OnboardingStage.DownloadingRuntime, vm.Stage);
+
+        vm.OpenDownloadPage(choice);
+        Assert.Empty(host.OpenedDownloadPages);
+
+        gate.SetResult(new RuntimeInstallResult(
+            true, RuntimeInstallOutcome.Launched, @"C:\temp\runtime.exe", null, null));
+        await download;
+        Assert.Equal(OnboardingStage.AwaitingRuntimeInstall, vm.Stage);
+    }
+
+    [Fact]
+    public async Task OpenDownloadPage_IsRefusedOutsideTheRecovery_StaleClickOpensNothing()
+    {
+        var host = new FakeHost
+        {
+            Install = (options, _) => Task.FromResult(options.RequireRuntime
+                ? InstallExit(options, 4, "", "cuda runtime missing")
+                : InstallSuccess(options)),
+        };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+        var choice = Assert.Single(vm.RuntimeChoices);
+
+        // The flow moves on ("I installed it — retry" succeeds to page 2).
+        await vm.RunPrimaryActionAsync();
+        Assert.Equal(OnboardingStage.ChoosingModel, vm.Stage);
+
+        vm.OpenDownloadPage(choice);
+
+        Assert.Empty(host.OpenedDownloadPages);
+        Assert.False(vm.HasError);
+        Assert.Equal(OnboardingStage.ChoosingModel, vm.Stage);
+    }
+
     // ---- The fake host ----
 
     private sealed class FakeHost : IOnboardingHost
@@ -846,6 +992,7 @@ public sealed class OnboardingViewModelTests
         public List<CancellationToken> InstallTokens { get; } = [];
         public List<RuntimeVendor> RequestedVendors { get; } = [];
         public List<RuntimeInstallerOption> RuntimeDownloads { get; } = [];
+        public List<Uri> OpenedDownloadPages { get; } = [];
         public List<IModel> Downloaded { get; } = [];
         public List<IModel> Loaded { get; } = [];
         public List<string> ServerStarts { get; } = [];
@@ -859,6 +1006,7 @@ public sealed class OnboardingViewModelTests
                 true, RuntimeInstallOutcome.Launched, @"C:\temp\runtime.exe", null, null));
         public Func<IReadOnlyList<OnboardingModelCard>> Cards = () => [CardA, CardB];
         public bool ServerStartResult = true;
+        public bool OpenDownloadPageResult = true;
         public Func<IModel, IProgress<ModelDownloadProgress>?, Task<bool>> Download = (model, progress) =>
         {
             progress?.Report(new ModelDownloadProgress(
@@ -896,11 +1044,24 @@ public sealed class OnboardingViewModelTests
             return Options(vendor);
         }
 
+        public Task<IReadOnlyList<RuntimeInstallerOption>> RuntimeOptionsAsync(
+            RuntimeVendor vendor, CancellationToken cancel)
+        {
+            RequestedVendors.Add(vendor);
+            return Task.FromResult(Options(vendor));
+        }
+
         public Task<RuntimeInstallResult> DownloadRuntimeAsync(
             RuntimeInstallerOption option, IProgress<RuntimeDownloadProgress>? progress, CancellationToken cancel)
         {
             RuntimeDownloads.Add(option);
             return Runtime(option, progress);
+        }
+
+        public bool OpenRuntimeDownloadPage(Uri url)
+        {
+            OpenedDownloadPages.Add(url);
+            return OpenDownloadPageResult;
         }
 
         public Task<IReadOnlyList<OnboardingModelCard>> LoadModelCardsAsync(CancellationToken cancel)

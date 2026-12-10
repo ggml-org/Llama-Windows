@@ -100,6 +100,15 @@ public sealed record OnboardingRuntimeChoice(
     /// identically labelled buttons stay tellable apart.
     /// </summary>
     public string DownloadButtonName => $"Download & run the {Title} installer";
+
+    /// <summary>
+    /// Accessible name of the choice's download-page action ("Open NVIDIA
+    /// CUDA download page"): it names the vendor, so the list's identically
+    /// labelled buttons stay tellable apart. This action stays enabled even
+    /// where <see cref="IsDownloadEnabled"/> is false — the vendor's download
+    /// page is openable even when this PC's architecture has no installer.
+    /// </summary>
+    public string DownloadPageButtonName => $"Open {Title} download page";
 }
 
 /// <summary>
@@ -150,6 +159,11 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
     private OnboardingModelCard? _selectedCard;
     private Repository? _selectedModel;
     private string? _lastDownloadFailure;
+
+    // The runtime-recovery attempt's raw stdout+stderr, retained on entry:
+    // the vendor download page is decided from exactly this text (with the
+    // clicked choice's vendor) — see OpenDownloadPage.
+    private string _runtimeRecoveryOutput = "";
 
     private OnboardingStage _stage = OnboardingStage.SetupIdle;
     private bool _onModelPage;
@@ -386,8 +400,30 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
     public IReadOnlyList<OnboardingModelCard> Cards
     {
         get => _cards;
-        private set => Set(ref _cards, value);
+        private set
+        {
+            Set(ref _cards, value);
+            OnPropertyChanged(nameof(Card0));
+            OnPropertyChanged(nameof(Card1));
+            OnPropertyChanged(nameof(Card2));
+            OnPropertyChanged(nameof(Card3));
+            OnPropertyChanged(nameof(HasCard0));
+            OnPropertyChanged(nameof(HasCard1));
+            OnPropertyChanged(nameof(HasCard2));
+            OnPropertyChanged(nameof(HasCard3));
+        }
     }
+
+    public OnboardingModelCard? Card0 => GetCard(0);
+    public OnboardingModelCard? Card1 => GetCard(1);
+    public OnboardingModelCard? Card2 => GetCard(2);
+    public OnboardingModelCard? Card3 => GetCard(3);
+    public bool HasCard0 => Card0 is not null;
+    public bool HasCard1 => Card1 is not null;
+    public bool HasCard2 => Card2 is not null;
+    public bool HasCard3 => Card3 is not null;
+
+    private OnboardingModelCard? GetCard(int index) => _cards.Count > index ? _cards[index] : null;
 
     public bool ShowCards
     {
@@ -450,7 +486,8 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
     /// <summary>Card selection is offered exactly while the choice is open and nothing is running.</summary>
     public bool CanSelectModel => Stage == OnboardingStage.ChoosingModel && !IsBusy;
 
-    // ---- Commands (thin, busy-guarded; every branch ends in visible state) ----
+    // ---- Commands (thin; every branch ends in visible state, and the ones
+    //      that run work are busy-guarded) ----
 
     /// <summary>
     /// The page-1 primary action, routed by stage: start the first strict
@@ -579,6 +616,39 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             }
         }
         finally { EndBusy(); }
+    }
+
+    /// <summary>
+    /// Opens the chosen vendor's runtime download page in the user's browser
+    /// — the manual alternative to downloading the installer here. The page
+    /// comes from the guidance
+    /// (<see cref="InstallRuntimeGuidance.DownloadPageFor"/>) for the
+    /// choice's vendor and the retained install output — never hardcoded.
+    /// A no-op outside the runtime-recovery stages: a stale button click
+    /// opens nothing. A page the host could not open becomes a visible
+    /// error; a successful open leaves no stale error behind.
+    /// </summary>
+    public void OpenDownloadPage(OnboardingRuntimeChoice choice)
+    {
+        ArgumentNullException.ThrowIfNull(choice);
+        // The same stale-state guard as InstallRuntimeAsync: the action lives
+        // only in the runtime recovery and its awaiting-the-user follow-up.
+        if (Stage is not (OnboardingStage.RuntimeRecovery or OnboardingStage.AwaitingRuntimeInstall)) return;
+
+        var page = InstallRuntimeGuidance.DownloadPageFor(choice.Option.Vendor, _runtimeRecoveryOutput);
+        Dispatch(() =>
+        {
+            ErrorTitle = "";
+            ErrorText = "";
+        });
+        if (_host.OpenRuntimeDownloadPage(page)) return;
+        Dispatch(() =>
+        {
+            ErrorTitle = "The download page could not be opened";
+            ErrorText =
+                $"Your browser did not open the {choice.Title} download page ({page.AbsoluteUri}). " +
+                "Open the vendor's site yourself, or use \"Download & run installer\".";
+        });
     }
 
     /// <summary>
@@ -713,10 +783,11 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
         // story, so both fall through to the ordinary setup error below.
         if (result.ExitCode is not (0 or -1))
         {
-            var vendor = InstallRuntimeGuidance.ClassifyOutput(result.Stdout + "\n" + result.Stderr);
+            var vendor = InstallRuntimeGuidance.ClassifyOutput(RetainedOutput(result));
             if (firstAttempt || vendor is not RuntimeVendor.Unknown)
             {
-                ApplyRuntimeRecovery(result, _host.RuntimeOptions(vendor).Select(ToChoice).ToList());
+                var options = await _host.RuntimeOptionsAsync(vendor, AttemptToken);
+                ApplyRuntimeRecovery(result, options.Select(ToChoice).ToList());
                 return;
             }
         }
@@ -731,21 +802,27 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
     /// action back to the plain reinstall.
     /// </summary>
     private void ApplyRuntimeRecovery(
-        InstallRunResult result, IReadOnlyList<OnboardingRuntimeChoice> choices) => Dispatch(() =>
+        InstallRunResult result, IReadOnlyList<OnboardingRuntimeChoice> choices)
     {
-        Stage = OnboardingStage.RuntimeRecovery;
-        StatusText = $"The llama.cpp setup exited with code {result.ExitCode}";
-        DetailText =
-            "The installer needs a GPU runtime to finish. Choose one below to download and run " +
-            "its official installer, then retry the llama.cpp setup. " +
-            "(These choices come from the installer output above — your GPU is never probed.)";
-        RuntimeChoices = choices;
-        ShowRuntimeChoices = true;
-        ShowInstallProgress = false;
-        ErrorTitle = "Setup details";
-        ErrorText = FailureDetail(result);
-        PrimaryActionText = "I installed it — retry";
-    });
+        // Retain the attempt's raw stdout+stderr here: the vendor download
+        // page is decided from exactly this text later (see OpenDownloadPage).
+        _runtimeRecoveryOutput = RetainedOutput(result);
+        Dispatch(() =>
+        {
+            Stage = OnboardingStage.RuntimeRecovery;
+            StatusText = $"The llama.cpp setup exited with code {result.ExitCode}";
+            DetailText =
+                "The installer needs a GPU runtime to finish. Choose one below to download and run " +
+                "its official installer, then retry the llama.cpp setup. " +
+                "(These choices come from the installer output above — your GPU is never probed.)";
+            RuntimeChoices = choices;
+            ShowRuntimeChoices = true;
+            ShowInstallProgress = false;
+            ErrorTitle = "Setup details";
+            ErrorText = FailureDetail(result);
+            PrimaryActionText = "I installed it — retry";
+        });
+    }
 
     private async Task StartServerThenAdvanceAsync()
     {
@@ -1080,6 +1157,13 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
     }
 
     // ---- Pure helpers ----
+
+    /// <summary>
+    /// The attempt's raw stdout+stderr — the only text the runtime guidance
+    /// ever sees (classification and the vendor download page), never the
+    /// failure message and never anything device-derived.
+    /// </summary>
+    private static string RetainedOutput(InstallRunResult result) => result.Stdout + "\n" + result.Stderr;
 
     /// <summary>The card adapted onto the existing model contract.</summary>
     private static Repository ToModel(OnboardingModelCard card) => new()

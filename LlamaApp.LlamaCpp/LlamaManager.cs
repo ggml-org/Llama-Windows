@@ -1247,8 +1247,9 @@ public sealed class LlamaManager
     ///
     /// <para>The PowerShell child's stdout and stderr are streamed live as
     /// <see cref="InstallOutput"/> lines through <paramref name="progress"/>
-    /// and retained in full in the returned <see cref="InstallRunResult"/>,
-    /// together with the real exit code — a nonzero code is never discarded
+    /// and retained in the returned <see cref="InstallRunResult"/> with the
+    /// real exit code — CLIXML blocks are filtered out of both views (the raw
+    /// streams stay in the debug log) and a nonzero code is never discarded
     /// (<see cref="InstallRunResult.ExitCode"/> is <c>-1</c> only when
     /// PowerShell never ran: download, integrity, or start failures).
     /// Success additionally requires the post-install binary/version proof
@@ -5033,9 +5034,11 @@ public sealed class LlamaManager
 
     // ---- Install ----
 
-    /// <summary>One install.ps1 run's raw outcome: the PowerShell exit code
-    /// plus the complete stdout/stderr text (the streams the pumps reported
-    /// line by line). A non-zero exit code is data, not an exception.</summary>
+    /// <summary>One install.ps1 run's outcome: the PowerShell exit code
+    /// plus the complete stdout/stderr text as the user sees it (the streams
+    /// the pumps reported line by line, with PowerShell's CLIXML blocks
+    /// filtered out — the unfiltered text stays in the debug log). A non-zero
+    /// exit code is data, not an exception.</summary>
     internal sealed record InstallerProcessRun(int ExitCode, string Stdout, string Stderr);
 
     /// <summary>One ceiling for the whole install-script download (headers
@@ -5126,10 +5129,9 @@ public sealed class LlamaManager
         // Fileless execution: base64(UTF-16LE) of the validated script for
         // PowerShell's -EncodedCommand. Nothing is written to disk — the
         // body travels from the (hash-logged) response through memory into
-        // the interpreter. The payload is
-        // public script content, so its brief visibility on the child's
-        // command line (WMI/process listings) leaks nothing; the size
-        // guard keeps it inside the CreateProcess command-line limit.
+        // the interpreter. The payload is public script content, so its brief
+        // visibility on the child's command line (WMI/process listings) leaks
+        // nothing; the size guard keeps it inside the CreateProcess limit.
         var encodedScript = InstallScriptIntegrity.EncodeCommand(scriptBytes);
 
         var psi = new ProcessStartInfo
@@ -5164,6 +5166,10 @@ public sealed class LlamaManager
         psi.ArgumentList.Add("-NoProfile");
         psi.ArgumentList.Add("-ExecutionPolicy");
         psi.ArgumentList.Add("Bypass");
+        // Keep host/information/progress records as readable text instead of
+        // the CLIXML PowerShell otherwise emits for redirected output.
+        psi.ArgumentList.Add("-OutputFormat");
+        psi.ArgumentList.Add("Text");
         psi.ArgumentList.Add("-EncodedCommand");
         psi.ArgumentList.Add(encodedScript);
 
@@ -5174,8 +5180,10 @@ public sealed class LlamaManager
             throw new InvalidOperationException("Could not start the install script.");
 
         // Stream both pipes line by line as they arrive (the onboarding UI
-        // shows the script's live output) while retaining the complete text;
-        // the run's real exit code travels with it — see InstallerProcessRun.
+        // shows the script's live output) while retaining the complete raw
+        // text for diagnostics — the captures also filter PowerShell's CLIXML
+        // blocks out of the line stream and the run text. The run's real exit
+        // code travels with it — see InstallerProcessRun.
         // The captures live HERE, not inside the pumps: a pump that fails or
         // never finishes must not cost the result the output that already
         // arrived, or the real exit code (never the pre-process -1/empty
@@ -5209,8 +5217,10 @@ public sealed class LlamaManager
         var stderr = stderrCapture.Text;
 
         Log.Debug($"install.ps1 exit code {proc.ExitCode}");
-        if (stdout.Length > 0) Log.Debug($"install.ps1 stdout: {stdout.Trim()}");
-        if (stderr.Length > 0) Log.Debug($"install.ps1 stderr: {stderr.Trim()}");
+        // The debug log keeps the RAW streams (CLIXML included) — filtering is
+        // for the user-visible output, never for the diagnostic record.
+        if (stdoutCapture.RawText.Length > 0) Log.Debug($"install.ps1 stdout: {stdoutCapture.RawText.Trim()}");
+        if (stderrCapture.RawText.Length > 0) Log.Debug($"install.ps1 stderr: {stderrCapture.RawText.Trim()}");
         return new InstallerProcessRun(proc.ExitCode, stdout, stderr);
     }
 
@@ -5235,11 +5245,12 @@ public sealed class LlamaManager
 
     /// <summary>
     /// Copies one redirected installer pipe into <paramref name="capture"/>
-    /// (see <see cref="InstallOutputCapture"/>), reporting each completed line
-    /// through <paramref name="progress"/> as it arrives. The capture is
-    /// caller-owned, so the text already read survives a pump that fails or is
-    /// abandoned — it is the run's output whatever happens to the pipe. A read
-    /// that fails (the killed tree's broken pipe, a throwing progress sink)
+    /// (see <see cref="InstallOutputCapture"/>), reporting each completed
+    /// CLIXML-filtered line through <paramref name="progress"/> as it
+    /// arrives. The capture is caller-owned, so the text already read survives
+    /// a pump that fails or is abandoned — it is the run's output whatever
+    /// happens to the pipe. A read that fails (the killed tree's broken pipe,
+    /// a throwing progress sink)
     /// ends the pump quietly after the trailing partial line is flushed to
     /// <paramref name="progress"/>; the stream otherwise runs to EOF.
     /// Internal for tests.
