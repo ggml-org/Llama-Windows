@@ -151,7 +151,7 @@ public sealed class LocalModelImportFailureTests : IDisposable
         var models = Path.Combine(_root, "models");
         using (var held = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            Assert.ThrowsAny<IOException>(() => LocalModelImport.Import(source, models));
+            Assert.Throws<UnauthorizedAccessException>(() => LocalModelImport.Import(source, models));
             Assert.Equal(Enumerable.Repeat((byte)9, 32), File.ReadAllBytes(target));
             AssertNoStaging(models);
         }
