@@ -271,14 +271,24 @@ public static class LocalModelImport
                 return new LocalModelImportResult(
                     LocalModelImportOutcome.AlreadyPresent, modelId, targetPath, ReplacedExisting: false);
 
-            File.Delete(targetPath);
             replacedExisting = true;
         }
 
-        var linked = LinkOrCopy(sourcePath, targetPath, modelsDir);
-        return new LocalModelImportResult(
-            linked ? LocalModelImportOutcome.Linked : LocalModelImportOutcome.Copied,
-            modelId, targetPath, replacedExisting);
+        var staging = CreateImportStaging(modelsDir);
+        try
+        {
+            var stagedFile = Path.Combine(staging, "new");
+            var linked = LinkOrCopy(sourcePath, stagedFile, modelsDir);
+            // Keep the current model until the replacement has been fully copied.
+            File.Move(stagedFile, targetPath, overwrite: true);
+            return new LocalModelImportResult(
+                linked ? LocalModelImportOutcome.Linked : LocalModelImportOutcome.Copied,
+                modelId, targetPath, replacedExisting);
+        }
+        finally
+        {
+            RemoveImportStaging(staging);
+        }
     }
 
     /// <summary>
@@ -301,22 +311,69 @@ public static class LocalModelImport
                     Path.Combine(targetDir, Path.GetFileName(files[0])),
                     ReplacedExisting: false, FileCount: files.Count);
 
-            Directory.Delete(targetDir, recursive: true);
             replacedExisting = true;
         }
 
-        Directory.CreateDirectory(targetDir);
-        var anyCopied = false;
-        foreach (var file in files)
+        var staging = CreateImportStaging(modelsDir);
+        var stagedDir = Path.Combine(staging, "new");
+        var previousDir = Path.Combine(staging, "previous");
+        var published = false;
+        try
         {
-            var target = Path.Combine(targetDir, Path.GetFileName(file));
-            anyCopied |= !LinkOrCopy(file, target, targetDir);
-        }
+            Directory.CreateDirectory(stagedDir);
+            var anyCopied = false;
+            foreach (var file in files)
+            {
+                var target = Path.Combine(stagedDir, Path.GetFileName(file));
+                anyCopied |= !LinkOrCopy(file, target, stagedDir);
+            }
 
-        return new LocalModelImportResult(
-            anyCopied ? LocalModelImportOutcome.Copied : LocalModelImportOutcome.Linked,
-            modelId, Path.Combine(targetDir, Path.GetFileName(files[0])),
-            replacedExisting, FileCount: files.Count);
+            // A sidecar failure must not remove the installed model or publish a partial set.
+            if (replacedExisting) Directory.Move(targetDir, previousDir);
+            try
+            {
+                Directory.Move(stagedDir, targetDir);
+            }
+            catch (Exception publishError)
+            {
+                try
+                {
+                    if (replacedExisting) Directory.Move(previousDir, targetDir);
+                }
+                catch (Exception restoreError)
+                {
+                    throw new IOException(
+                        $"Couldn't replace the model. The previous files are preserved in '{previousDir}'.",
+                        new AggregateException(publishError, restoreError));
+                }
+                throw;
+            }
+            published = true;
+
+            return new LocalModelImportResult(
+                anyCopied ? LocalModelImportOutcome.Copied : LocalModelImportOutcome.Linked,
+                modelId, Path.Combine(targetDir, Path.GetFileName(files[0])),
+                replacedExisting, FileCount: files.Count);
+        }
+        finally
+        {
+            // A failed rollback leaves the only previous copy here for recovery.
+            if (published || !Directory.Exists(previousDir)) RemoveImportStaging(staging);
+        }
+    }
+
+    private static string CreateImportStaging(string modelsDir)
+    {
+        // The router scans one directory level: no GGUF lives directly in this directory.
+        var staging = Path.Combine(modelsDir, ".import-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+        return staging;
+    }
+
+    private static void RemoveImportStaging(string staging)
+    {
+        try { Directory.Delete(staging, recursive: true); }
+        catch (Exception ex) { Log.Warn(ex, "could not remove model import staging directory"); }
     }
 
     private static bool DirectoryHasFile(string targetDir, string sourcePath)
