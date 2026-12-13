@@ -3453,10 +3453,7 @@ public sealed class LlamaManager
         // is released on EVERY exit path — the early returns from a POST failure
         // and the throw on cancellation used to skip the only Dispose() call,
         // leaking an HTTP connection per failed/canceled download.
-        using var sseResponse = await _http.GetAsync(
-            "/models/sse",
-            HttpCompletionOption.ResponseHeadersRead,
-            cancel);
+        using var sseResponse = await GetSseResponseAsync(_http, SseOpenHeaderTimeout, cancel);
         sseResponse.EnsureSuccessStatusCode();
 
         // Read the SSE stream on a background task; it feeds events into a
@@ -3822,18 +3819,16 @@ public sealed class LlamaManager
     internal static async Task<HttpResponseMessage?> OpenSseWithHeaderTimeoutAsync(
         HttpClient http, TimeSpan headerTimeout, CancellationToken cancel)
     {
-        using var budget = WithTimeout(headerTimeout, cancel);
         try
         {
-            var resp = await http.GetAsync(
-                "/models/sse", HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            var resp = await GetSseResponseAsync(http, headerTimeout, cancel);
             if (resp.IsSuccessStatusCode) return resp;
 
             Log.Warn($"SSE stream rejected ({(int)resp.StatusCode}); progress falls back to the poller");
             resp.Dispose();
             return null;
         }
-        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        catch (TimeoutException)
         {
             Log.Warn("SSE stream headers timed out; progress falls back to the poller");
             return null;
@@ -3842,6 +3837,23 @@ public sealed class LlamaManager
         {
             Log.Warn(ex, "SSE stream unavailable; progress falls back to the poller");
             return null;
+        }
+    }
+
+    private static async Task<HttpResponseMessage> GetSseResponseAsync(
+        HttpClient http, TimeSpan headerTimeout, CancellationToken cancel)
+    {
+        using var budget = WithTimeout(headerTimeout, cancel);
+        try
+        {
+            return await http.GetAsync(
+                "/models/sse", HttpCompletionOption.ResponseHeadersRead, budget.Token);
+        }
+        catch (OperationCanceledException ex) when (!cancel.IsCancellationRequested)
+        {
+            // Downloads require this stream. Surface a failed start, not a user
+            // cancellation that would silently remove the pending model row.
+            throw new TimeoutException("Timed out opening model progress. Try again.", ex);
         }
     }
 
