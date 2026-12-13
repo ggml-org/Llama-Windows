@@ -689,7 +689,7 @@ public sealed class ModelItemDetailsViewModel : INotifyPropertyChanged, IDisposa
 
         if (path is null)
         {
-            var located = ModelFileLocator.TryFind(serverModelId);
+            var located = ModelFileLocator.TryFind(serverModelId, ModelFileLocator.DefaultCacheRoots(mgr.CacheDirectory));
             if (located is null) return null;
             path = located.PrimaryFilePath;
             size = located.TotalSizeBytes;

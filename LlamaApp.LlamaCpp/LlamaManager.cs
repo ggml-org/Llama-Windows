@@ -4170,7 +4170,7 @@ public sealed class LlamaManager
     public string? FindModelFilePath(string serverModelId)
         => FindModelFilePath(
             serverModelId, _enrolledModelPaths,
-            ModelFileLocator.DefaultCacheRoots(), ManagedModelsDir);
+            ModelFileLocator.DefaultCacheRoots(CacheDirectory), ManagedModelsDir);
 
     /// <summary>
     /// <see cref="FindModelFilePath(string)"/> with its sources injectable —
