@@ -3875,7 +3875,8 @@ public sealed class LlamaManager
             
             return resp.IsSuccessStatusCode;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        // A request timeout is a failed action; only caller cancellation escapes.
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancel.IsCancellationRequested)
         {
             Log.Error(ex, "model unload request threw");
             return false;
@@ -3915,7 +3916,8 @@ public sealed class LlamaManager
             }
             return resp.IsSuccessStatusCode;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        // A request timeout is a failed action; only caller cancellation escapes.
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancel.IsCancellationRequested)
         {
             Log.Error(ex, "model delete request threw");
             return false;
