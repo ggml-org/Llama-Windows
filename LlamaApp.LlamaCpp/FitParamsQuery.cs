@@ -173,9 +173,12 @@ public static partial class FitParamsQuery
         {
             await proc.WaitForExitAsync(timeout.Token);
         }
-        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
+            // Disposing Process does not stop it; leaving the details view must
+            // release the probe just like its timeout does.
             try { proc.Kill(entireProcessTree: true); } catch { /* best-effort */ }
+            cancel.ThrowIfCancellationRequested();
             return null;
         }
 

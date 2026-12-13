@@ -166,9 +166,12 @@ public static partial class DeviceQuery
         {
             await proc.WaitForExitAsync(timeout.Token);
         }
-        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
+            // Disposing Process does not stop it; a cancelled device query must
+            // release its probe just like the timeout does.
             try { proc.Kill(entireProcessTree: true); } catch { /* best-effort */ }
+            cancel.ThrowIfCancellationRequested();
             return null;
         }
 
