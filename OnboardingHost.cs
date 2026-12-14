@@ -77,6 +77,16 @@ public interface IOnboardingHost
 
     /// <summary>Loads one downloaded model into the running server.</summary>
     Task<bool> LoadModelAsync(IModel model, IProgress<double>? progress, CancellationToken cancel);
+
+    /// <summary>
+    /// Confirms that a load the server ACCEPTED actually happened: waits
+    /// until the running server's model list reports
+    /// <paramref name="model"/>'s exact <see cref="IModel.ServerModelId"/> as
+    /// loaded (or sleeping — it wakes transparently), polling about every
+    /// 500ms. False when the model is still not resident once
+    /// <paramref name="timeout"/> expires or <paramref name="cancel"/> fires.
+    /// </summary>
+    Task<bool> WaitForModelLoadedAsync(IModel model, TimeSpan timeout, CancellationToken cancel);
 }
 
 /// <summary>
@@ -137,4 +147,43 @@ public sealed class OnboardingHost : IOnboardingHost
 
     public Task<bool> LoadModelAsync(IModel model, IProgress<double>? progress, CancellationToken cancel)
         => LlamaManager.Shared.LoadModelAsync(model, progress, contextLengthTokens: null, cancel);
+
+    public async Task<bool> WaitForModelLoadedAsync(IModel model, TimeSpan timeout, CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        var deadline = DateTime.UtcNow + timeout;
+        try
+        {
+            while (true)
+            {
+                // The supervisor's published snapshot first — free when its
+                // per-second poller already saw the residency; only a miss
+                // costs a fetch, whose fresh list is checked too.
+                if (IsResident(LlamaManager.Shared.LastModelsSnapshot, model.ServerModelId)) return true;
+                if (cancel.IsCancellationRequested || DateTime.UtcNow >= deadline) return false;
+                if (IsResident(await LlamaManager.Shared.GetModelsAsync(cancel), model.ServerModelId)) return true;
+                if (cancel.IsCancellationRequested || DateTime.UtcNow >= deadline) return false;
+                await Task.Delay(500, cancel);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled mid-poll: the model is not confirmed resident.
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether the listing carries <paramref name="serverModelId"/> as
+    /// resident — <see cref="LlamaManager.ServerModel.IsLoaded"/> counts both
+    /// <c>loaded</c> and <c>sleeping</c>.
+    /// </summary>
+    private static bool IsResident(
+        IReadOnlyList<LlamaManager.ServerModel> models, string serverModelId)
+    {
+        foreach (var model in models)
+            if (model.IsLoaded && string.Equals(model.Id, serverModelId, StringComparison.Ordinal))
+                return true;
+        return false;
+    }
 }

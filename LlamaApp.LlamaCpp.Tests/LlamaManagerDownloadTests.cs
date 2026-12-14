@@ -10,7 +10,12 @@ namespace LlamaApp.LlamaCpp.Tests;
 /// <see cref="LlamaManager"/>: SSE events must be matched to the download
 /// that started them even though the server ids a model by its bare repo
 /// while the download is in flight (the quant resolves only on completion),
-/// while the download itself is started with the repo:quant form.
+/// while the download itself is started with the repo:quant form — and when
+/// both ids pin a quant, the quants must agree so concurrent downloads of one
+/// repo in different quants don't cross-terminate each other.
+/// <para>Also covers the terminal-state classification the SSE-less download
+/// fallback polls the model list with
+/// (<c>LlamaManager.TryClassifyDownloadPoll</c>).</para>
 /// </summary>
 public class LlamaManagerDownloadTests
 {
@@ -43,6 +48,58 @@ public class LlamaManagerDownloadTests
     public void Another_Repo_Does_Not_Match_Without_Quant()
         => Assert.False(LlamaManager.SameDownloadModel(
             "ggml-org/gpt-oss-20b-GGUF", "ggml-org/gemma-3-4b-it-GGUF:Q4_0"));
+
+    [Fact]
+    public void Same_Repo_Different_Quant_Does_Not_Match()
+        => Assert.False(LlamaManager.SameDownloadModel(
+            "ggml-org/gemma-3-4b-it-GGUF:Q8_0", "ggml-org/gemma-3-4b-it-GGUF:Q4_0"));
+
+    [Fact]
+    public void Same_Repo_Different_Quant_Does_Not_Match_Reversed()
+        => Assert.False(LlamaManager.SameDownloadModel(
+            "ggml-org/gemma-3-4b-it-GGUF:Q4_0", "ggml-org/gemma-3-4b-it-GGUF:Q8_0"));
+
+    [Fact]
+    public void Same_Repo_Same_Quant_Matches_Across_Casing()
+        => Assert.True(LlamaManager.SameDownloadModel(
+            "GGML-ORG/GEMMA-3-4B-IT-GGUF:q4_0", "ggml-org/gemma-3-4b-it-GGUF:Q4_0"));
+
+    [Fact]
+    public void Quantified_Event_Matches_Bare_Wanted_Id()
+        => Assert.True(LlamaManager.SameDownloadModel(
+            "ggml-org/gemma-3-4b-it-GGUF:Q4_0", "ggml-org/gemma-3-4b-it-GGUF"));
+
+    [Fact]
+    public void Poll_Listed_Downloading_Keeps_Waiting()
+        => Assert.False(LlamaManager.TryClassifyDownloadPoll(Entry("downloading"), out _));
+
+    [Fact]
+    public void Poll_Listed_Not_Downloading_Is_Success()
+    {
+        Assert.True(LlamaManager.TryClassifyDownloadPoll(Entry("unloaded"), out var success));
+        Assert.True(success);
+    }
+
+    [Fact]
+    public void Poll_Listed_Incomplete_Is_Failure()
+    {
+        Assert.True(LlamaManager.TryClassifyDownloadPoll(Entry("incomplete"), out var success));
+        Assert.False(success);
+    }
+
+    [Fact]
+    public void Poll_Listed_Failed_Is_Failure()
+    {
+        Assert.True(LlamaManager.TryClassifyDownloadPoll(Entry("unloaded", failed: true), out var success));
+        Assert.False(success);
+    }
+
+    [Fact]
+    public void Poll_Absent_Never_Listed_Is_Failure()
+    {
+        Assert.True(LlamaManager.TryClassifyDownloadPoll(null, out var success));
+        Assert.False(success);
+    }
 
     [Fact]
     public void Per_File_Events_Retain_Omitted_Files_And_Move_Aggregate_Forward()
@@ -120,6 +177,9 @@ public class LlamaManagerDownloadTests
         Assert.False(restarted.Done);
         Assert.False(restarted.Failed);
     }
+
+    private static LlamaManager.ServerModel Entry(string status, bool failed = false)
+        => new() { Id = "ggml-org/gemma-3-4b-it-GGUF:Q4_0", Status = status, IsFailed = failed };
 
     private static ModelDownloadProgress Observe(
         ModelDownloadProgressAccumulator aggregate, string json)

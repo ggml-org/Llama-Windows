@@ -884,9 +884,18 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
         {
             cards = await _host.LoadModelCardsAsync(AttemptToken);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
-            ApplyCancelled();
+            // Only a cancelled attempt token is the window closing (a pause);
+            // the catalog's request timeout throws the same exception type
+            // and is the stage's retryable failure — never a dead-end
+            // "Cancelled" the model page cannot escape.
+            if (AttemptToken.IsCancellationRequested)
+            {
+                ApplyCancelled();
+                return;
+            }
+            ApplyCatalogError(TimeoutDetail(ex));
             return;
         }
         catch (Exception ex)
@@ -941,9 +950,17 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             downloaded = await _host.DownloadModelAsync(
                 model, new Sink<ModelDownloadProgress>(Dispatch, ApplyDownloadProgress), AttemptToken);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
-            ApplyCancelled();
+            // Only a cancelled attempt token is the window closing (a pause);
+            // the download's request timeout throws the same exception type
+            // and is the stage's retryable failure.
+            if (AttemptToken.IsCancellationRequested)
+            {
+                ApplyCancelled();
+                return;
+            }
+            ApplyDownloadError(TimeoutDetail(ex));
             return;
         }
         catch (Exception ex)
@@ -979,15 +996,33 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             ModelProgressText = "Loading…";
         });
 
-        bool loaded;
+        bool loaded = false;
+        var resident = false;
         try
         {
             loaded = await _host.LoadModelAsync(
                 model, new Sink<double>(Dispatch, ApplyLoadProgress), AttemptToken);
+            if (loaded)
+            {
+                // The load POST merely ACCEPTS the request (its stream can
+                // break, the model process can take minutes to spawn): the
+                // success claim below waits until the server actually lists
+                // the model as resident.
+                resident = await _host.WaitForModelLoadedAsync(
+                    model, TimeSpan.FromMinutes(3), AttemptToken);
+            }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
-            ApplyCancelled();
+            // Only a cancelled attempt token is the window closing (a pause);
+            // the load's request timeout throws the same exception type and
+            // is the stage's retryable failure.
+            if (AttemptToken.IsCancellationRequested)
+            {
+                ApplyCancelled();
+                return;
+            }
+            ApplyLoadError(TimeoutDetail(ex));
             return;
         }
         catch (Exception ex)
@@ -1000,6 +1035,24 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
         {
             // Downloaded but not loaded: a failure, never claimed as success.
             ApplyLoadError(null);
+            return;
+        }
+
+        if (!resident)
+        {
+            if (AttemptToken.IsCancellationRequested)
+            {
+                // The window closed while waiting for residency: still a
+                // pause, never presented as a failure.
+                ApplyCancelled();
+                return;
+            }
+            // Accepted is not resident: without the confirmation the model
+            // page would claim "downloaded and loaded" for a model the
+            // server never made resident.
+            ApplyLoadError(
+                "The server accepted the load, but the model did not become resident in time. " +
+                "The downloaded files are kept — retry the load.");
             return;
         }
 
@@ -1214,6 +1267,17 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             ? "No further detail was reported."
             : detail.Trim();
     }
+
+    /// <summary>
+    /// The retryable-failure detail for a request timeout: a timeout surfaces
+    /// as <see cref="OperationCanceledException"/> exactly like a user
+    /// cancel, but its story is "the request timed out" — plus whatever the
+    /// exception itself carries.
+    /// </summary>
+    private static string TimeoutDetail(OperationCanceledException ex)
+        => string.IsNullOrWhiteSpace(ex.Message)
+            ? "The request timed out."
+            : $"The request timed out. {ex.Message.Trim()}";
 
     // ---- Plumbing ----
 

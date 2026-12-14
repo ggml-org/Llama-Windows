@@ -3515,17 +3515,22 @@ public sealed class LlamaManager
     /// Downloads a model by asking the running llama server to fetch it. The
     /// server (router mode) handles the actual Hugging Face transfer; this
     /// method just <b>POST</b>s <c>{"model": "&lt;name&gt;"}</c> to
-    /// <c>/models</c> and tracks progress via the <c>/models/sse</c> stream.
+    /// <c>/models</c> and tracks progress via the <c>/models/sse</c> stream —
+    /// or, when that stream can't be opened, by polling the server's model
+    /// list.
     /// <para>Flow:
     /// <list type="number">
     /// <item>Open an SSE connection to <c>/models/sse</c> and start parsing
-    /// events.</item>
+    /// events. The open is bounded: when the stream can't be opened, the
+    /// download is still started and tracked by polling the model list
+    /// instead.</item>
     /// <item>POST the model name to <c>/models</c> — the server kicks off the
     /// download and emits <c>download_progress</c> SSE events.</item>
     /// <item>Sum the per-URL <c>done</c>/<c>total</c> bytes from each progress
     /// event and report them via <paramref name="progress"/>.</item>
     /// <item>Complete (return) when a <c>download_finished</c> or
-    /// <c>download_failed</c> event arrives for the model.</item>
+    /// <c>download_failed</c> event arrives for the model — or, in the
+    /// polling fallback, when the model list reports a terminal state.</item>
     /// </list></para>
     /// </summary>
     /// <param name="model">The model to download; <see cref="IModel.ServerModelId"/>
@@ -3557,24 +3562,34 @@ public sealed class LlamaManager
         // in the cache).
         var modelName = model.ServerModelId;
 
-        // Open the SSE stream first so we don't miss the earliest progress events.
-        // HttpCompletionOption.ResponseHeadersRead lets us read the body as it
-        // arrives rather than buffering the whole (infinite) stream.
+        // Open the SSE stream first so we don't miss the earliest progress
+        // events — through the bounded helper: the shared client runs with an
+        // infinite timeout, so a stalled response-header wait must not block
+        // the POST below forever (see SseOpenHeaderTimeout). HttpCompletion-
+        // Option.ResponseHeadersRead lets us read the body as it arrives
+        // rather than buffering the whole (infinite) stream.
         // `using` so the response (and its underlying connection / Content stream)
         // is released on EVERY exit path — the early returns from a POST failure
         // and the throw on cancellation used to skip the only Dispose() call,
         // leaking an HTTP connection per failed/canceled download.
-        using var sseResponse = await _http.GetAsync(
-            "/models/sse",
-            HttpCompletionOption.ResponseHeadersRead,
-            cancel);
-        sseResponse.EnsureSuccessStatusCode();
+        using var sseResponse = await TryOpenSseAsync(cancel);
 
-        // Read the SSE stream on a background task; it feeds events into a
-        // channel we consume below. This decouples line-by-line parsing from
-        // the POST + completion logic.
-        var stream = await sseResponse.Content.ReadAsStreamAsync(cancel);
-        var reader = new StreamReader(stream);
+        // The SSE reader — or null when the stream could not be opened. The
+        // download is still started (below) and then tracked by polling the
+        // server's model list instead.
+        StreamReader? reader = null;
+        if (sseResponse is not null)
+        {
+            // Read the SSE stream on a background task; it feeds events into a
+            // channel we consume below. This decouples line-by-line parsing from
+            // the POST + completion logic.
+            var stream = await sseResponse.Content.ReadAsStreamAsync(cancel);
+            reader = new StreamReader(stream);
+        }
+        else
+        {
+            Log.Warn($"SSE progress stream unavailable for {modelName}; download falls back to model-list polling");
+        }
 
         using var sseCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
 
@@ -3605,6 +3620,12 @@ public sealed class LlamaManager
                 ExceptionType: ex.GetType().Name));
             return false;
         }
+
+        // Without an SSE stream the download is running but unwatched: track
+        // it by polling the server's model list until it reaches a terminal
+        // state.
+        if (reader is null)
+            return await PollDownloadToCompletionAsync(modelName, progress, cancel);
 
         // Consume SSE events until the download finishes or fails for our model.
         // ParseSseStreamAsync is an async iterator that yields events as they
@@ -3691,6 +3712,113 @@ public sealed class LlamaManager
             Log.Warn($"SSE stream ended before a terminal download event for {modelName}");
 
         return success;
+    }
+
+    /// <summary>
+    /// Poll-based completion tracking for a download whose <c>/models/sse</c>
+    /// stream could not be opened: the POST has already started the download,
+    /// so poll the server's model list (<c>GET /models</c>) about once a second
+    /// until it reports a terminal state — see
+    /// <see cref="TryClassifyDownloadPoll"/>. This is only the SSE path's
+    /// degradation; when the stream opens, its event-driven completion
+    /// semantics are unchanged. Cancellation mirrors the SSE path: the
+    /// server-side download is stopped via
+    /// <see cref="CancelServerDownloadAsync"/>, <c>Cancelled</c> is reported,
+    /// and the cancellation propagates to the caller.
+    /// </summary>
+    private async Task<bool> PollDownloadToCompletionAsync(
+        string modelName,
+        IProgress<ModelDownloadProgress>? progress,
+        CancellationToken cancel)
+    {
+        var everListed = false;
+        try
+        {
+            while (true)
+            {
+                // FetchModelsAsync folds a failed fetch (and a caller
+                // cancellation mid-fetch) into a null result; re-asserting
+                // here keeps `cancel` authoritative either way.
+                cancel.ThrowIfCancellationRequested();
+                var models = await FetchModelsAsync(reload: false, cancel) ?? [];
+                var entry =
+                    models.FirstOrDefault(m => string.Equals(m.Id, modelName, StringComparison.OrdinalIgnoreCase))
+                    ?? models.FirstOrDefault(m => SameDownloadModel(m.Id, modelName));
+                if (entry is not null) everListed = true;
+
+                if (!TryClassifyDownloadPoll(entry, out var success))
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1), cancel);
+                    continue;
+                }
+
+                if (success)
+                {
+                    progress?.Report(new ModelDownloadProgress(
+                        modelName, 0, 0, Done: true, Failed: false, Message: "Download complete"));
+                    return true;
+                }
+
+                progress?.Report(new ModelDownloadProgress(
+                    modelName, 0, 0, Done: false, Failed: true,
+                    Message: PollFailureMessage(entry, everListed)));
+                return false;
+            }
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            // User canceled — ask the server to stop the download, exactly as
+            // the SSE-event path does.
+            await CancelServerDownloadAsync(modelName);
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: false, Message: "Cancelled"));
+            throw;
+        }
+
+        static string PollFailureMessage(ServerModel? entry, bool everListed) => entry switch
+        {
+            null when !everListed =>
+                "The download never appeared in the server's model list",
+            null =>
+                "The model left the server's model list before the download completed",
+            { IsIncomplete: true } =>
+                "The server reports the download as incomplete (partial files are kept — retry to resume)",
+            _ =>
+                "The server reports the download as failed",
+        };
+    }
+
+    /// <summary>
+    /// Terminal-state classification for one <c>GET /models</c> observation
+    /// during the poll-based download tracking (the SSE-less fallback of
+    /// <see cref="DownloadModelAsync"/>). Pure — unit-testable without a
+    /// server.
+    /// </summary>
+    /// <param name="entry">The poll's entry for the download (matched via
+    /// <see cref="SameDownloadModel"/>), or <c>null</c> when the model list
+    /// does not list it.</param>
+    /// <param name="success">On a terminal classification
+    /// (returns <c>true</c>): whether the download completed successfully.
+    /// Meaningless while the download is still in flight.</param>
+    /// <returns><c>true</c> when the poll observed a terminal state — the
+    /// entry listed and no longer downloading (success unless incomplete or
+    /// failed), listed <c>incomplete</c>/<c>failed</c> (failure), or absent:
+    /// the download never appears in the server's model list (failure).
+    /// <c>false</c> while it is listed as still downloading — keep polling.</returns>
+    internal static bool TryClassifyDownloadPoll(ServerModel? entry, out bool success)
+    {
+        if (entry is null)
+        {
+            success = false; // never listed — nothing to wait for
+            return true;
+        }
+        if (entry.IsDownloading)
+        {
+            success = false;
+            return false; // still in flight
+        }
+        success = !(entry.IsIncomplete || entry.IsFailed);
+        return true;
     }
 
     /// <summary>
@@ -4842,14 +4970,46 @@ public sealed class LlamaManager
     /// repo while the download is in flight (the quant resolves only on
     /// completion), while <paramref name="wantedId"/> is the repo:quant form
     /// the download was started with.
+    /// <para>When <b>both</b> ids carry a quant suffix (the text after the
+    /// last <c>:</c> following the repo's first <c>/</c>), the quants must
+    /// also be equal, case-insensitively: matching on the repo alone would
+    /// cross-terminate concurrent downloads of the same repo in different
+    /// quants (e.g. Q4_0 and Q8_0), letting one download's terminal event
+    /// complete — or fail — the other's watcher. An id without a quant suffix
+    /// keeps the bare-repo matching above.</para>
     /// </summary>
     internal static bool SameDownloadModel(string eventId, string wantedId)
     {
         if (eventId == "*") return true;
         if (string.Equals(eventId, wantedId, StringComparison.OrdinalIgnoreCase)) return true;
+
+        // Both ids pin a quant: the bare-repo match below is not enough — the
+        // quants must agree for the event to belong to this download.
+        var eventQuant = QuantSuffix(eventId);
+        var wantedQuant = QuantSuffix(wantedId);
+        if (eventQuant is not null && wantedQuant is not null &&
+            !string.Equals(eventQuant, wantedQuant, StringComparison.OrdinalIgnoreCase))
+            return false;
+
         var eventRepo = eventId.Split(':')[0];
         var wantedRepo = wantedId.Split(':')[0];
         return string.Equals(eventRepo, wantedRepo, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// A server model id's quant suffix — the text after the last <c>:</c>
+    /// that follows the repo's first <c>/</c> (e.g. <c>Q4_0</c> in
+    /// <c>ggml-org/gemma-3-4b-it-GGUF:Q4_0</c>) — or <c>null</c> when the id
+    /// carries no quant suffix: the bare repo the server uses while a download
+    /// is in flight.
+    /// </summary>
+    private static string? QuantSuffix(string id)
+    {
+        var slash = id.IndexOf('/');
+        var colon = id.LastIndexOf(':');
+        return slash >= 0 && colon > slash && colon + 1 < id.Length
+            ? id[(colon + 1)..]
+            : null;
     }
 
     /// <summary>
