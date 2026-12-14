@@ -175,4 +175,127 @@ public sealed class LocalModelImportFailureTests : IDisposable
         Assert.Equal(new byte[] { 12, 13 }, File.ReadAllBytes(result.TargetPath));
         AssertNoStaging(models);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LayoutSwitch_ReplacesTheOtherInstallation(bool directoryLayout)
+    {
+        var oldSource = Write("old/model.gguf", 21);
+        if (!directoryLayout) Write("old/mmproj-model.gguf", 22);
+        var models = Path.Combine(_root, "models");
+        LocalModelImport.Import(oldSource, models);
+
+        var source = Write("new/model.gguf", 23, 64);
+        if (directoryLayout) Write("new/mmproj-model.gguf", 24);
+
+        var result = LocalModelImport.Import(source, models);
+
+        Assert.True(result.ReplacedExisting);
+        Assert.Equal(directoryLayout, Directory.Exists(Path.Combine(models, "model")));
+        Assert.Equal(!directoryLayout, File.Exists(Path.Combine(models, "model.gguf")));
+        Assert.Equal(File.ReadAllBytes(source), File.ReadAllBytes(result.TargetPath));
+        Assert.Equal(Enumerable.Repeat((byte)21, 32), File.ReadAllBytes(oldSource));
+        AssertNoStaging(models);
+        Assert.Equal(LocalModelImportOutcome.AlreadyPresent, LocalModelImport.Import(source, models).Outcome);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void LayoutCollision_KeepsOnlyTheRequestedInstallation(bool directoryLayout, bool identical)
+    {
+        var source = Write("source/model.gguf", 31, 64);
+        if (directoryLayout) Write("source/mmproj-model.gguf", 32);
+        var models = Path.Combine(_root, "models");
+        Write("models/model.gguf", 33);
+        Write("models/model/model.gguf", 34);
+        Write("models/model/mmproj-model.gguf", 35);
+        var target = directoryLayout ? Path.Combine(models, "model/model.gguf") : Path.Combine(models, "model.gguf");
+        if (identical)
+        {
+            File.Copy(source, target, overwrite: true);
+            File.SetLastWriteTimeUtc(target, File.GetLastWriteTimeUtc(source));
+            if (directoryLayout)
+            {
+                var companion = Path.Combine(_root, "source/mmproj-model.gguf");
+                var targetCompanion = Path.Combine(models, "model/mmproj-model.gguf");
+                File.Copy(companion, targetCompanion, overwrite: true);
+                File.SetLastWriteTimeUtc(targetCompanion, File.GetLastWriteTimeUtc(companion));
+            }
+        }
+
+        var result = LocalModelImport.Import(source, models);
+
+        Assert.True(result.ReplacedExisting);
+        Assert.Equal(directoryLayout, Directory.Exists(Path.Combine(models, "model")));
+        Assert.Equal(!directoryLayout, File.Exists(Path.Combine(models, "model.gguf")));
+        Assert.Equal(File.ReadAllBytes(source), File.ReadAllBytes(result.TargetPath));
+        AssertNoStaging(models);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LayoutReopen_RemovesTheOtherInstallationWithoutCopying(bool directoryLayout)
+    {
+        var file = Write("models/model.gguf", 41);
+        var directoryFile = Write("models/model/model.gguf", 42);
+        Write("models/model/mmproj-model.gguf", 43);
+        var source = directoryLayout ? directoryFile : file;
+        var models = Path.Combine(_root, "models");
+        var bytes = File.ReadAllBytes(source);
+
+        var result = LocalModelImport.Import(source, models);
+
+        Assert.Equal(LocalModelImportOutcome.AlreadyPresent, result.Outcome);
+        Assert.True(result.ReplacedExisting);
+        Assert.Equal(bytes, File.ReadAllBytes(result.TargetPath));
+        Assert.Equal(directoryLayout, Directory.Exists(Path.Combine(models, "model")));
+        Assert.Equal(!directoryLayout, File.Exists(Path.Combine(models, "model.gguf")));
+        AssertNoStaging(models);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LayoutFailure_PreservesTheOtherInstallation(bool directoryLayout)
+    {
+        var models = Path.Combine(_root, "models");
+        var previous = Write(directoryLayout ? "models/model.gguf" : "models/model/model.gguf", 51);
+        var source = Write("source/model.gguf", 52, 64);
+        var broken = directoryLayout ? Path.Combine(_root, "source/mmproj-model.gguf") : source;
+        if (!directoryLayout) File.Delete(source);
+        File.CreateSymbolicLink(broken, Path.Combine(_root, "missing.gguf"));
+
+        Assert.ThrowsAny<IOException>(() => LocalModelImport.Import(source, models));
+
+        Assert.Equal(Enumerable.Repeat((byte)51, 32), File.ReadAllBytes(previous));
+        Assert.Equal(!directoryLayout, Directory.Exists(Path.Combine(models, "model")));
+        Assert.Equal(directoryLayout, File.Exists(Path.Combine(models, "model.gguf")));
+        AssertNoStaging(models);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WindowsLayoutSecondBackupFailure_RestoresTheFirstBackup(bool directoryLayout)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var models = Path.Combine(_root, "models");
+        var previousFile = Write("models/model.gguf", 61);
+        var previousDirectoryFile = Write("models/model/model.gguf", 62);
+        var source = Write("source/model.gguf", 63, 64);
+        if (directoryLayout) Write("source/mmproj-model.gguf", 64);
+        using (var held = new FileStream(previousDirectoryFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.ThrowsAny<IOException>(() => LocalModelImport.Import(source, models));
+            Assert.Equal(Enumerable.Repeat((byte)61, 32), File.ReadAllBytes(previousFile));
+            Assert.Equal(Enumerable.Repeat((byte)62, 32), File.ReadAllBytes(previousDirectoryFile));
+            AssertNoStaging(models);
+        }
+    }
 }
