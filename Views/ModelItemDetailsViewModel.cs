@@ -663,37 +663,35 @@ public sealed class ModelItemDetailsViewModel : INotifyPropertyChanged, IDisposa
     /// <summary>
     /// The default runtime-details loader: takes the model's on-disk path from
     /// the manager's latest /models snapshot when the server reports one
-    /// (falling back to a fresh fetch), otherwise locates the GGUF in the
-    /// local download caches (<see cref="ModelFileLocator"/> — the router's
-    /// /models payload carries no path), then reads the GGUF header. Returns
-    /// null when the model has no findable local file.
+    /// (falling back to a fresh fetch), otherwise locates the GGUF via the
+    /// manager's resolver (<see cref="LlamaManager.FindModelFilePath(string)"/>
+    /// — the router's /models payload carries no path, and the configured
+    /// cache directory must count), then reads the GGUF header. Returns null
+    /// when the model has no findable local file.
     /// </summary>
     internal static async Task<ModelRuntimeDetails?> LoadRuntimeDetailsAsync(
         string serverModelId, CancellationToken cancel)
     {
         var mgr = LlamaManager.Shared;
         string? path = null;
-        long size = 0;
 
         if (mgr.ServerStatus == LlamaManager.ServerState.Running)
         {
             var sm = FindServerModel(mgr.LastModelsSnapshot, serverModelId)
                      ?? FindServerModel(await mgr.GetModelsAsync(cancel), serverModelId);
-            if (sm?.Path is { } serverPath)
-            {
-                path = serverPath;
-                try { size = new FileInfo(path).Length; }
-                catch (Exception ex) { Log.Debug("model file size unreadable: " + ex.Message); }
-            }
+            if (sm?.Path is { } serverPath) path = serverPath;
         }
 
-        if (path is null)
-        {
-            var located = ModelFileLocator.TryFind(serverModelId);
-            if (located is null) return null;
-            path = located.PrimaryFilePath;
-            size = located.TotalSizeBytes;
-        }
+        // The server-reported path wins; when the server reports none, the
+        // configured cache directory is the authority for where downloads
+        // land — resolve through the manager (it probes that cache before the
+        // machine's default roots), not ModelFileLocator's defaults alone.
+        path ??= mgr.FindModelFilePath(serverModelId);
+        if (path is null) return null;
+
+        long size = 0;
+        try { size = new FileInfo(path).Length; }
+        catch (Exception ex) { Log.Debug("model file size unreadable: " + ex.Message); }
 
         var info = await GgufMetadata.ReadContextInfoAsync(path, cancel);
         return new ModelRuntimeDetails(size, info, path);

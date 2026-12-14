@@ -125,8 +125,10 @@ namespace LlamaApp.Views
         private Task<List<ModelFamily>> _familiesTask = Task.FromResult(new List<ModelFamily>());
 
         // <summary>
-        // The catalog reshaped into a bare-repo-id → <see cref="Repository"/>
-        // lookup, collapsing the per-quant duplicates. Built EXACTLY ONCE, as a
+        // The catalog reshaped into a bare-repo-id → the repo's per-quant
+        // <see cref="Repository"/> builds lookup (a repo appears once per quant
+        // in the flattened catalog; each row enriches with the build matching
+        // its own quant — see <see cref="SelectCatalogBuild"/>). Built EXACTLY ONCE, as a
         // continuation over <see cref="_familiesTask"/> — the awaiters (initial
         // populate, the per-second poller reconcile, the download-row builders)
         // all share the same projected task, so the GroupBy/ToDictionary runs
@@ -135,8 +137,8 @@ namespace LlamaApp.Views
         // catalog on every call, allocating a fresh dictionary each second.
         // Completed-empty until the first flyout show, like _familiesTask.
         // </summary>
-        private Task<Dictionary<string, Repository>> _catalogByRepoTask =
-            Task.FromResult(new Dictionary<string, Repository>(StringComparer.OrdinalIgnoreCase));
+        private Task<Dictionary<string, IReadOnlyList<Repository>>> _catalogByRepoTask =
+            Task.FromResult(new Dictionary<string, IReadOnlyList<Repository>>(StringComparer.OrdinalIgnoreCase));
 
         // Re-entry guard for LoadLocalModelsAsync: 0 idle, 1 running.
         // StateChanged can re-trigger a load while an earlier invocation is
@@ -345,7 +347,8 @@ namespace LlamaApp.Views
             _catalogByRepoTask = _familiesTask.ContinueWith(
                 t => Catalog.Flatten(t.Result)
                     .GroupBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase),
+                    .ToDictionary(g => g.Key, g => (IReadOnlyList<Repository>)g.ToList(),
+                        StringComparer.OrdinalIgnoreCase),
                 TaskContinuationOptions.NotOnFaulted | TaskContinuationOptions.RunContinuationsAsynchronously);
         }
 
@@ -500,16 +503,16 @@ namespace LlamaApp.Views
         }
 
         /// <summary>
-        /// Returns the cached catalog reshaped into a bare-repo-id →
-        /// <see cref="Repository"/> lookup, collapsing the per-quant duplicates
-        /// (a repo can appear several times in the flattened catalog). The
+        /// Returns the cached catalog reshaped into a bare-repo-id → the repo's
+        /// per-quant <see cref="Repository"/> builds lookup (a repo can appear
+        /// several times in the flattened catalog, once per quant). The
         /// projection is materialized once by a continuation over
         /// <see cref="_familiesTask"/> in <see cref="LoadModels"/>; callers just
         /// await the shared <see cref="_catalogByRepoTask"/> so a high-frequency
         /// caller (the 1s <c>/models</c> poller via <see cref="ReconcileAsync"/>)
         /// doesn’t re-GroupBy the catalog on every tick.
         /// </summary>
-        private Task<Dictionary<string, Repository>> GetCatalogByRepoAsync() => _catalogByRepoTask;
+        private Task<Dictionary<string, IReadOnlyList<Repository>>> GetCatalogByRepoAsync() => _catalogByRepoTask;
 
         /// <summary>
         /// Builds an enriched <see cref="ModelItem"/> for a server-reported
@@ -518,10 +521,15 @@ namespace LlamaApp.Views
         /// so an already-loaded model lands straight on the OpenInNewWindow glyph.
         /// </summary>
         private static ModelItem BuildLocalItem(
-            LlamaManager.ServerModel sm, Dictionary<string, Repository> byRepo)
+            LlamaManager.ServerModel sm, Dictionary<string, IReadOnlyList<Repository>> byRepo)
         {
             var (repo, quant) = SplitServerId(sm.Id);
-            byRepo.TryGetValue(repo, out var matched);
+            byRepo.TryGetValue(repo, out var builds);
+            // Enrich with the build of the repo that carries the server id's
+            // quant — a repo with several quants must not all show the FIRST
+            // build's size/params. Bare-repo ids (mid-download) and quants the
+            // catalog doesn't list fall back to the first build.
+            var matched = builds is null ? null : SelectCatalogBuild(builds, quant);
             // A local model with no catalog entry still gets its family's logo
             // when its NAME says the family (gemma-…, Qwen…, GLM-…): a known
             // model loaded from a folder enrollment or an import, or a Hub
@@ -530,7 +538,7 @@ namespace LlamaApp.Views
             var brand = matched?.Brand ?? ModelItem.LocalBrandFromName(repo);
             var item = new ModelItem
             {
-                Name = DeriveDisplayName(repo, quant, byRepo),
+                Name = DeriveDisplayName(repo, quant, matched),
                 RepoName = repo,
                 Quant = quant,
                 Description = matched?.Description ?? "",
@@ -574,14 +582,52 @@ namespace LlamaApp.Views
         }
 
         /// <summary>
+        /// Picks the build of a repo carrying <paramref name="quant"/>
+        /// (case-insensitive) out of the repo's catalog builds. A bare-repo id
+        /// (mid-download — the quant is resolved only once the download
+        /// completes) or a quant the catalog doesn't list falls back to the
+        /// first build, so the row still shows catalog metadata while its quant
+        /// settles. Null only for an empty build list.
+        /// </summary>
+        internal static Repository? SelectCatalogBuild(IReadOnlyList<Repository> builds, string? quant)
+        {
+            if (!string.IsNullOrEmpty(quant))
+            {
+                foreach (var build in builds)
+                {
+                    if (string.Equals(build.Quant, quant, StringComparison.OrdinalIgnoreCase))
+                        return build;
+                }
+            }
+            return builds.Count > 0 ? builds[0] : null;
+        }
+
+        /// <summary>
+        /// True when the row carrying <paramref name="rowQuant"/> may be adopted
+        /// for <paramref name="serverId"/> (matched and re-keyed under it): the
+        /// quants agree, the server id is bare (older servers id a mid-download
+        /// model by its bare repo), the row carries no quant of its own, or the
+        /// row is mid-download (its quant is still being resolved — the catalog
+        /// quant a row was tapped with can differ from the quant the server
+        /// reports once the download completes). Two ids that both carry a quant
+        /// and disagree name different builds: downloading Q8_0 must never steal
+        /// the Q4_0 row (and vice-versa).
+        /// </summary>
+        internal static bool CanAdoptServerId(string serverId, string? rowQuant, bool rowIsDownloading)
+        {
+            var (_, quant) = SplitServerId(serverId);
+            if (quant.Length == 0 || string.IsNullOrEmpty(rowQuant)) return true;
+            return string.Equals(quant, rowQuant, StringComparison.OrdinalIgnoreCase) || rowIsDownloading;
+        }
+
+        /// <summary>
         /// Builds a display name for a server-reported model: the catalog's
         /// <c>DisplayName</c> with the quant in parens when known, else the last
         /// path segment of the repo id (with quant in parens).
         /// </summary>
         private static string DeriveDisplayName(
-            string repo, string quant, Dictionary<string, Repository> byRepo)
+            string repo, string quant, Repository? matched)
         {
-            byRepo.TryGetValue(repo, out var matched);
             var baseName = !string.IsNullOrEmpty(matched?.DisplayName)
                 ? matched.DisplayName
                 : repo.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? repo;
@@ -2722,8 +2768,8 @@ namespace LlamaApp.Views
 
             foreach (var sm in serverModels)
             {
-                if (!_localByServerId.TryGetValue(sm.Id, out var item) &&
-                    (item = FindLocalByRepo(sm.Id)) is not null)
+                ModelItem? item;
+                if (!_localByServerId.TryGetValue(sm.Id, out item))
                 {
                     // Exact-match miss, but a row for the same repo exists: the
                     // server ids a mid-download model by its bare repo (the quant
@@ -2731,7 +2777,17 @@ namespace LlamaApp.Views
                     // moved from Recommended is keyed repo:catalogQuant. Adopt
                     // the server's id — adding a row here would show the model
                     // twice for the whole download (and leave a stale row after).
-                    AdoptServerId(item, sm.Id);
+                    // Only a row whose quant identity allows it (see
+                    // CanAdoptServerId): a row of a different quant is a
+                    // different build and keeps its own identity — this server
+                    // model gets its own entry below.
+                    var found = FindLocalByRepo(sm.Id);
+                    if (found is not null && CanAdoptServerId(sm.Id, found.Quant,
+                            found.IsDownloading || found.DownloadCancellation is not null))
+                    {
+                        AdoptServerId(found, sm.Id);
+                        item = found;
+                    }
                 }
 
                 if (item is not null)
@@ -3067,9 +3123,12 @@ namespace LlamaApp.Views
         /// keyed <c>repo:quant</c> (e.g. moved from Recommended on tap).
         ///
         /// <para>When several rows share the repo (multiple quants installed),
-        /// an exact quant match wins; a bare-repo id (mid-download) prefers a
-        /// row that is itself mid-download, so the transient id never steals
-        /// another quant's key and duplicates the model in the list.</para>
+        /// a row carrying a DIFFERENT quant is a different build and is never
+        /// matched (downloading Q8_0 must not steal the Q4_0 row, and
+        /// vice-versa). Among the remaining candidates an exact quant match
+        /// wins; a bare-repo id (mid-download) prefers a row that is itself
+        /// mid-download, so the transient id never duplicates the model in the
+        /// list.</para>
         /// </summary>
         private ModelItem? FindLocalByRepo(string serverId)
         {
@@ -3079,6 +3138,13 @@ namespace LlamaApp.Views
             {
                 var (rowRepo, rowQuant) = SplitServerId(key);
                 if (!string.Equals(rowRepo, repo, StringComparison.OrdinalIgnoreCase)) continue;
+
+                // Both ids carry a quant and they disagree — a different build
+                // of the same repo, never this id's row: the server model gets
+                // its own entry instead of stealing the row.
+                if (quant.Length > 0 && rowQuant.Length > 0 &&
+                    !string.Equals(rowQuant, quant, StringComparison.OrdinalIgnoreCase))
+                    continue;
 
                 // Both ids carry a quant and they agree — exact hit.
                 if (quant.Length > 0 && rowQuant.Length > 0 &&
@@ -3099,7 +3165,8 @@ namespace LlamaApp.Views
         /// resolved quant once the id carries one (mid-download ids are bare
         /// repos) — <c>/models/load</c> and <c>DELETE /models/{name}</c> must use
         /// the server's real id, which can differ from the catalog quant the row
-        /// was tapped with.
+        /// was tapped with. Callers only hand in rows <see cref="CanAdoptServerId"/>
+        /// allows — a row of a different quant is a different build and stays put.
         /// </summary>
         private void AdoptServerId(ModelItem item, string serverId)
         {
