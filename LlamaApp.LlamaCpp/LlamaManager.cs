@@ -1731,8 +1731,21 @@ public sealed class LlamaManager
 
             // Point the HF cache at the user-configured directory so the server
             // resolves downloaded models from the same place the app scans.
-            if (!string.IsNullOrEmpty(CacheDirectory) && Directory.Exists(CacheDirectory))
+            if (!string.IsNullOrWhiteSpace(CacheDirectory))
+            {
+                // A not-yet-created custom path would be silently ignored (the
+                // server then downloads into its default cache on C:), so
+                // create it first — best-effort, a failure only warns.
+                try { Directory.CreateDirectory(CacheDirectory); }
+                catch (Exception ex) { Log.Warn(ex, "cache directory could not be created"); }
+
+                // Both variables, never just HF_HUB_CACHE: llama.cpp's
+                // common/hf-cache.cpp resolves LLAMA_CACHE before HF_HUB_CACHE,
+                // so a machine-level LLAMA_CACHE would win over HF_HUB_CACHE
+                // alone and split the cache across two directories.
+                psi.EnvironmentVariables["LLAMA_CACHE"] = CacheDirectory;
                 psi.EnvironmentVariables["HF_HUB_CACHE"] = CacheDirectory;
+            }
 
             // Hand the server the app-generated API key (non-loopback binds) as
             // an environment variable — the same channel as HF_TOKEN below, and
@@ -4261,14 +4274,29 @@ public sealed class LlamaManager
     /// populated, so this resolves locally, in order: the enrolled-folder scan
     /// map (that scan already walked the trees — and covers stem ids and
     /// shards the cache layouts don't), the cache/managed flat layouts
-    /// <see cref="ModelFileLocator"/> probes, and the managed models dir's
-    /// direct <c>{id}.gguf</c> (Open-With imports). Null when nothing on disk
-    /// matches — the row then simply hides its reveal button.
+    /// <see cref="ModelFileLocator"/> probes — the configured
+    /// <see cref="CacheDirectory"/> first, then the machine's default roots —
+    /// and the managed models dir's direct <c>{id}.gguf</c> (Open-With
+    /// imports). Null when nothing on disk matches — the row then simply
+    /// hides its reveal button.
     /// </summary>
     public string? FindModelFilePath(string serverModelId)
-        => FindModelFilePath(
-            serverModelId, _enrolledModelPaths,
-            ModelFileLocator.DefaultCacheRoots(), ManagedModelsDir);
+    {
+        // The configured cache directory is the authority for where downloads
+        // land: probe it before the machine's default roots, deduplicated
+        // case-insensitively (a custom cache often is one of the defaults).
+        var roots = new List<string>();
+        void Add(string? root)
+        {
+            if (!string.IsNullOrWhiteSpace(root) &&
+                !roots.Contains(root, StringComparer.OrdinalIgnoreCase))
+                roots.Add(root);
+        }
+        Add(CacheDirectory);
+        foreach (var root in ModelFileLocator.DefaultCacheRoots()) Add(root);
+
+        return FindModelFilePath(serverModelId, _enrolledModelPaths, roots, ManagedModelsDir);
+    }
 
     /// <summary>
     /// <see cref="FindModelFilePath(string)"/> with its sources injectable —

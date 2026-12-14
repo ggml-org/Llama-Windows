@@ -180,9 +180,9 @@ public static class ModelFileLocator
 
     /// <summary>
     /// Picks the matching files out of <paramref name="files"/>: the quant
-    /// must appear in the filename (a bare repo id matches any model file),
-    /// mmproj vision projectors never count. Sorted so shard 00001 is the
-    /// primary; the size sums every shard.
+    /// must appear in the filename as a whole token (a bare repo id matches
+    /// any model file), mmproj vision projectors never count. Sorted so shard
+    /// 00001 is the primary; the size sums every shard.
     /// </summary>
     private static LocatedModel? ProbeFiles(IEnumerable<string> files, string? quant)
     {
@@ -219,10 +219,32 @@ public static class ModelFileLocator
         return 0;
     }
 
+    /// <summary>
+    /// The name must be a real model file (mmproj vision projectors never
+    /// count) and, when a quant was requested, carry it as a whole token:
+    /// bounded by the string edges or a <c>-</c>/<c>.</c> on both sides.
+    /// Substring hits are different quants/builds — Q4_0 must not match
+    /// <c>…-Q4_0_4_4.gguf</c>, and Q4_K_M neither <c>…-Q4_K_M_XXL.gguf</c> nor
+    /// <c>…-XQ4_K_M.gguf</c> — while underscores inside the token are part of
+    /// it (Q4_K_M).
+    /// </summary>
     private static bool Matches(string name, string? quant)
     {
         if (name.Contains("mmproj", StringComparison.OrdinalIgnoreCase)) return false;
-        return quant is null || name.Contains(quant, StringComparison.OrdinalIgnoreCase);
+        return quant is null || ContainsQuantToken(name, quant);
+    }
+
+    private static bool ContainsQuantToken(string name, string quant)
+    {
+        var at = -1;
+        while ((at = name.IndexOf(quant, at + 1, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            var end = at + quant.Length;
+            var boundedBefore = at == 0 || name[at - 1] is '-' or '.';
+            var boundedAfter = end == name.Length || name[end] is '-' or '.';
+            if (boundedBefore && boundedAfter) return true;
+        }
+        return false;
     }
 
     private static IEnumerable<string> SafeEnumerate(string dir, string pattern)
