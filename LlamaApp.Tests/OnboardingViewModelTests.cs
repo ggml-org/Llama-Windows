@@ -20,7 +20,10 @@ namespace LlamaApp.Tests;
 /// missing runtime re-enters the recovery instead of stranding the user;
 /// the model page downloads the card's
 /// quant-qualified id with byte progress, loads it, and reports download/load
-/// failures honestly; cancellation is a pause, never a failure; double-taps
+/// failures honestly; a genuine cancellation is a pause, never a failure,
+/// while a request timeout is a retryable failure — never a fake
+/// cancellation that dead-ends the page; completion is claimed only once the
+/// server reports the model resident; double-taps
 /// are refused; and the "Open download page" action opens the guidance's
 /// vendor page for the clicked choice from the retained streams, refusing
 /// every state but the runtime recovery.
@@ -726,6 +729,103 @@ public sealed class OnboardingViewModelTests
         Assert.Equal(OnboardingStage.Complete, vm.Stage);
     }
 
+    [Fact]
+    public async Task CatalogTimeout_IsARetryableFailure_NeverAFakeCancellation()
+    {
+        // The catalog request timed out — the attempt token never fired, so
+        // this is the stage's retryable failure, not a window-close pause.
+        var host = new FakeHost
+        {
+            Cards = () => throw new OperationCanceledException(),
+        };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        Assert.Equal(OnboardingStage.CatalogFailed, vm.Stage);
+        Assert.True(vm.HasError);
+        Assert.Contains("timed out", vm.ErrorText);
+
+        host.Cards = () => [CardA];
+        await vm.RetryModelAsync();
+
+        Assert.Equal(OnboardingStage.ChoosingModel, vm.Stage);
+    }
+
+    [Fact]
+    public async Task DownloadTimeout_IsARetryableFailure_AndTheRetrySucceeds()
+    {
+        var host = new FakeHost();
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        host.Download = (_, _) => throw new OperationCanceledException();
+        await vm.SelectCardAsync(vm.Cards[0]);
+
+        // Retryable download failure — the model page keeps a retry, unlike
+        // the dead-end "Cancelled" stage.
+        Assert.Equal(OnboardingStage.DownloadFailed, vm.Stage);
+        Assert.True(vm.HasError);
+        Assert.True(vm.ShowModelRetry);
+        Assert.Contains("timed out", vm.ErrorText);
+        Assert.False(vm.ShowCompletion);
+
+        host.Download = (model, progress) =>
+        {
+            progress?.Report(new ModelDownloadProgress(
+                model.ServerModelId, 100, 100, Done: true, Failed: false, Message: "Download complete"));
+            return Task.FromResult(true);
+        };
+        await vm.RetryModelAsync();
+
+        Assert.Equal(OnboardingStage.Complete, vm.Stage);
+        Assert.True(vm.ShowCompletion);
+    }
+
+    [Fact]
+    public async Task LoadTimeout_IsARetryableFailure_AndTheRetryCompletes()
+    {
+        var host = new FakeHost();
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        host.Load = (_, _) => throw new OperationCanceledException();
+        await vm.SelectCardAsync(vm.Cards[0]);
+
+        Assert.Equal(OnboardingStage.LoadFailed, vm.Stage);
+        Assert.True(vm.HasError);
+        Assert.Contains("timed out", vm.ErrorText);
+        Assert.False(vm.ShowCompletion);
+
+        host.Load = (_, _) => Task.FromResult(true);
+        await vm.RetryModelAsync();
+
+        Assert.Single(host.Downloaded); // the retry reloads, never redownloads
+        Assert.Equal(OnboardingStage.Complete, vm.Stage);
+    }
+
+    [Fact]
+    public async Task LoadAccepted_ButNeverResident_IsAFailure_NeverCompletion()
+    {
+        // The load request was accepted, but the model never became resident:
+        // "downloaded and loaded" must not be claimed.
+        var host = new FakeHost { WaitForLoaded = false };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        await vm.SelectCardAsync(vm.Cards[0]);
+
+        Assert.Equal(OnboardingStage.LoadFailed, vm.Stage);
+        Assert.False(vm.ShowCompletion);
+        Assert.Contains("resident", vm.ErrorText);
+
+        host.WaitForLoaded = true;
+        await vm.RetryModelAsync();
+
+        Assert.Single(host.Downloaded); // the retry reloads the downloaded model
+        Assert.Equal(OnboardingStage.Complete, vm.Stage);
+        Assert.True(vm.ShowCompletion);
+    }
+
     // ---- Cancellation and double-taps ----
 
     [Fact]
@@ -794,8 +894,14 @@ public sealed class OnboardingViewModelTests
         var vm = new OnboardingViewModel(host);
         await vm.StartSetupAsync();
 
-        host.Download = (_, _) => throw new OperationCanceledException();
-        await vm.SelectCardAsync(vm.Cards[0]);
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Download = (_, _) => gate.Task;
+        var selecting = vm.SelectCardAsync(vm.Cards[0]);
+
+        // The real cancel entry point (a closing window) mid-download: the
+        // attempt token fires — a pause, never a failure.
+        vm.Cancel();
+        await selecting;
 
         Assert.Equal(OnboardingStage.Cancelled, vm.Stage);
         Assert.False(vm.HasError);
@@ -1014,20 +1120,25 @@ public sealed class OnboardingViewModelTests
             return Task.FromResult(true);
         };
         public Func<IModel, IProgress<double>?, Task<bool>> Load = (_, _) => Task.FromResult(true);
+        public bool WaitForLoaded = true;
 
         public async Task<InstallRunResult> InstallAsync(
             InstallAttemptOptions options, IProgress<InstallOutput>? progress, CancellationToken cancel)
         {
             Installs.Add(options);
             InstallTokens.Add(cancel);
-            // A pending attempt honors its token like the real installer: an
-            // already-cancelled token never starts the work, and an in-flight
-            // attempt stops when the token fires.
+            return await StoppableAsync(cancel, () => Install(options, progress));
+        }
+
+        // A pending attempt honors its token like the real host: an
+        // already-cancelled token never starts the work, and an in-flight
+        // attempt stops when the token fires.
+        private static async Task<T> StoppableAsync<T>(CancellationToken cancel, Func<Task<T>> start)
+        {
             cancel.ThrowIfCancellationRequested();
-            var attempt = Install(options, progress);
+            var attempt = start();
             if (attempt.IsCompleted) return await attempt;
-            var stopped = new TaskCompletionSource<InstallRunResult>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
+            var stopped = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
             using var registration = cancel.Register(() => stopped.TrySetCanceled(cancel));
             return await await Task.WhenAny(attempt, stopped.Task);
         }
@@ -1071,7 +1182,7 @@ public sealed class OnboardingViewModelTests
             IModel model, IProgress<ModelDownloadProgress>? progress, CancellationToken cancel)
         {
             Downloaded.Add(model);
-            return Download(model, progress);
+            return StoppableAsync(cancel, () => Download(model, progress));
         }
 
         public Task<bool> LoadModelAsync(IModel model, IProgress<double>? progress, CancellationToken cancel)
@@ -1079,5 +1190,8 @@ public sealed class OnboardingViewModelTests
             Loaded.Add(model);
             return Load(model, progress);
         }
+
+        public Task<bool> WaitForModelLoadedAsync(IModel model, TimeSpan timeout, CancellationToken cancel)
+            => Task.FromResult(WaitForLoaded);
     }
 }
