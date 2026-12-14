@@ -5,10 +5,19 @@ using LlamaApp.Llama;
 namespace LlamaApp.Views;
 
 /// <summary>
+/// The verdict of the model-fit preflight: whether the model's estimated
+/// footprint fits this machine (<see cref="MemoryFitResult.Fits"/>) and the
+/// one-line detail behind the decision (<see cref="MemoryFitResult.Details"/>)
+/// — shown verbatim when the check blocks a download.
+/// </summary>
+public sealed record ModelFitCheck(bool Fits, string Details);
+
+/// <summary>
 /// The operations the first-run onboarding needs from the app around it:
 /// one llama.cpp install attempt with full outcome reporting, starting the
 /// local server, the runtime-recovery download/launch and vendor download
-/// page, loading the curated starter cards, and downloading/loading one
+/// page, loading the curated starter cards, the disk-space and memory
+/// preflights for one model download, and downloading/loading one
 /// model. This is the seam that
 /// keeps <see cref="OnboardingViewModel"/> testable without WinUI, a process,
 /// or the network: the window plugs in <see cref="OnboardingHost"/> (the real
@@ -68,6 +77,24 @@ public interface IOnboardingHost
 
     /// <summary>The curated starter cards from the remote catalog.</summary>
     Task<IReadOnlyList<OnboardingModelCard>> LoadModelCardsAsync(CancellationToken cancel);
+
+    /// <summary>
+    /// Disk-space preflight for one model download (see
+    /// <see cref="DiskSpace.HasEnoughSpace"/>): false only when the cache
+    /// drive is known to be too small for <paramref name="sizeBytes"/>.
+    /// <paramref name="freeBytes"/> receives the probe result for messaging;
+    /// an unknown size (0) or a failed probe never blocks.
+    /// </summary>
+    bool HasEnoughDiskSpace(ulong sizeBytes, out long freeBytes);
+
+    /// <summary>
+    /// Memory preflight for one model download (see
+    /// <see cref="LlamaManager.CheckModelFitAsync"/>): whether the model's
+    /// estimated footprint fits this machine, with the one-line detail
+    /// behind the verdict. Unknown inputs fail open, never block.
+    /// </summary>
+    Task<ModelFitCheck> CheckModelFitAsync(
+        string parameters, string? quant, ulong sizeBytes, CancellationToken cancel);
 
     /// <summary>Downloads one model through the running server.</summary>
     Task<bool> DownloadModelAsync(
@@ -138,6 +165,16 @@ public sealed class OnboardingHost : IOnboardingHost
 
     public Task<IReadOnlyList<OnboardingModelCard>> LoadModelCardsAsync(CancellationToken cancel)
         => OnboardingModelCards.LoadAsync(cancel);
+
+    public bool HasEnoughDiskSpace(ulong sizeBytes, out long freeBytes)
+        => DiskSpace.HasEnoughSpace(Settings.Current.CacheDirectory, sizeBytes, out freeBytes);
+
+    public async Task<ModelFitCheck> CheckModelFitAsync(
+        string parameters, string? quant, ulong sizeBytes, CancellationToken cancel)
+    {
+        var fit = await LlamaManager.Shared.CheckModelFitAsync(parameters, quant, sizeBytes, cancel);
+        return new ModelFitCheck(fit.Fits, fit.Details);
+    }
 
     public Task<bool> DownloadModelAsync(
         IModel model,

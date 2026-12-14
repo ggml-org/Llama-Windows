@@ -117,6 +117,17 @@ public sealed class OnboardingInstallerTests : IDisposable
         Assert.Equal(RuntimeVendor.Unknown, InstallRuntimeGuidance.ClassifyOutput("x86_64 windows_amd64 shipped"));
     }
 
+    [Theory]
+    // install.ps1 probes CUDA before ROCm, so an AMD machine's output carries
+    // CUDA probe noise before its own detection line — the explicit line wins.
+    [InlineData("Probing CUDA...\nAMD GPU detected, but the HIP SDK is not installed.", RuntimeVendor.Amd)]
+    [InlineData("probing cuda...\namd gpu detected, but the hip sdk is not installed.", RuntimeVendor.Amd)]
+    [InlineData("Probing CUDA...\nNVIDIA GPU detected, the CUDA runtime is available.\nHIP SDK not found; ROCm probe skipped.", RuntimeVendor.Nvidia)]
+    // With neither detection line the token-root fallback is unchanged.
+    [InlineData("Probing CUDA...\nHIP SDK not found; ROCm probe skipped.", RuntimeVendor.Unknown)]
+    public void Explicit_Detection_Lines_Outweigh_Probe_Noise(string output, RuntimeVendor expected)
+        => Assert.Equal(expected, InstallRuntimeGuidance.ClassifyOutput(output));
+
     // ---- Vendor download-page URL resolution ----
 
     [Theory]
