@@ -944,6 +944,49 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             ModelProgressText = "Starting…";
         });
 
+        // Preflights before a multi-GB download starts — the same guards the
+        // tray's one-tap path applies (Views/MainWindow.xaml.cs
+        // StartRecommendedDownloadAsync): disk space first (an unknown size
+        // never blocks), then whether the model fits this machine. A failed
+        // probe fails open — a guess we don't have must never block a
+        // download.
+        try
+        {
+            if (card.SizeBytes > 0 &&
+                !_host.HasEnoughDiskSpace(card.SizeBytes, out var freeBytes))
+            {
+                ApplyDownloadError(
+                    $"Not enough free disk space: the download needs {card.SizeBytes} bytes " +
+                    $"but only {freeBytes} bytes are free. Free up some space and try again.");
+                return;
+            }
+
+            var fit = await _host.CheckModelFitAsync(
+                card.Parameters, card.Quant, card.SizeBytes, AttemptToken);
+            if (!fit.Fits)
+            {
+                ApplyDownloadError(fit.Details);
+                return;
+            }
+        }
+        catch (OperationCanceledException ex)
+        {
+            // Same cancellation contract as the download below: only a
+            // cancelled attempt token is the window closing (a pause); the
+            // probe's request timeout is the stage's retryable failure.
+            if (AttemptToken.IsCancellationRequested)
+            {
+                ApplyCancelled();
+                return;
+            }
+            ApplyDownloadError(TimeoutDetail(ex));
+            return;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn(ex, "download preflight failed; allowing the download");
+        }
+
         bool downloaded;
         try
         {

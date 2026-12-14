@@ -20,7 +20,9 @@ namespace LlamaApp.Tests;
 /// missing runtime re-enters the recovery instead of stranding the user;
 /// the model page downloads the card's
 /// quant-qualified id with byte progress, loads it, and reports download/load
-/// failures honestly; a genuine cancellation is a pause, never a failure,
+/// failures honestly; each download is preflighted for disk space and model
+/// fit (an unknown size or a failed probe never blocks); a genuine
+/// cancellation is a pause, never a failure,
 /// while a request timeout is a retryable failure — never a fake
 /// cancellation that dead-ends the page; completion is claimed only once the
 /// server reports the model resident; double-taps
@@ -35,7 +37,12 @@ public sealed class OnboardingViewModelTests
     private static readonly OnboardingModelCard CardB = NewCard(
         "Gemma 4 E4B", "ggml-org/gemma-4-E4B-it-GGUF", "Q4_0");
 
-    private static OnboardingModelCard NewCard(string name, string repo, string quant) => new()
+    /// <summary>A card with a known multi-GB size — the preflight subject.</summary>
+    private static readonly OnboardingModelCard BigCard = NewCard(
+        "Big Model", "ggml-org/big-model-GGUF", "Q4_K_M", sizeBytes: 5_000_000_000);
+
+    private static OnboardingModelCard NewCard(
+        string name, string repo, string quant, ulong sizeBytes = 0) => new()
     {
         Name = name,
         FamilyName = name,
@@ -43,6 +50,7 @@ public sealed class OnboardingViewModelTests
         Repo = repo,
         Quant = quant,
         Size = "1.4 GB",
+        SizeBytes = sizeBytes,
         Description = "A small starter model.",
         Brand = "Test Brand",
         License = "Apache 2.0",
@@ -636,6 +644,86 @@ public sealed class OnboardingViewModelTests
     }
 
     [Fact]
+    public async Task InsufficientDiskSpace_BlocksTheDownloadBeforeItStarts_NamingTheFreeSpace()
+    {
+        var host = new FakeHost
+        {
+            Cards = () => [BigCard],
+            Disk = _ => (false, 1234),
+        };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        await vm.SelectCardAsync(vm.Cards[0]);
+
+        // Blocked before the download starts — the host never sees it — and
+        // the error names the needed and free byte counts.
+        Assert.Equal(OnboardingStage.DownloadFailed, vm.Stage);
+        Assert.True(vm.HasError);
+        Assert.Empty(host.Downloaded);
+        Assert.Empty(host.Loaded);
+        Assert.Contains("free", vm.ErrorText);
+        Assert.Contains("1234", vm.ErrorText);
+        Assert.Contains($"{BigCard.SizeBytes}", vm.ErrorText);
+        Assert.False(vm.ShowCompletion);
+    }
+
+    [Fact]
+    public async Task ModelThatDoesNotFit_BlocksTheDownloadBeforeItStarts_WithTheFitDetails()
+    {
+        var host = new FakeHost
+        {
+            Cards = () => [BigCard],
+            Fit = (_, _, _) => new ModelFitCheck(false, "needs 30 GB; only 8 GB free"),
+        };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        await vm.SelectCardAsync(vm.Cards[0]);
+
+        Assert.Equal(OnboardingStage.DownloadFailed, vm.Stage);
+        Assert.True(vm.HasError);
+        Assert.Empty(host.Downloaded);
+        Assert.Empty(host.Loaded);
+        Assert.Contains("needs 30 GB; only 8 GB free", vm.ErrorText);
+        Assert.False(vm.ShowCompletion);
+    }
+
+    [Fact]
+    public async Task PreflightsPass_TheDownloadProceeds_AndCompletes()
+    {
+        var host = new FakeHost { Cards = () => [BigCard] };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        await vm.SelectCardAsync(vm.Cards[0]);
+
+        // Both preflights ran against the card's real size and passed…
+        Assert.Equal(BigCard.SizeBytes, Assert.Single(host.DiskChecks));
+        // …and the download ran to completion.
+        Assert.Single(host.Downloaded);
+        Assert.Single(host.Loaded);
+        Assert.Equal(OnboardingStage.Complete, vm.Stage);
+        Assert.True(vm.ShowCompletion);
+    }
+
+    [Fact]
+    public async Task UnknownSize_SkipsTheDiskCheck_NeverBlocks()
+    {
+        // The default cards carry no size — and a disk probe that would block
+        // anything it saw must never run for them.
+        var host = new FakeHost { Disk = _ => (false, 0) };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+
+        await vm.SelectCardAsync(vm.Cards[0]);
+
+        Assert.Empty(host.DiskChecks);
+        Assert.Single(host.Downloaded);
+        Assert.Equal(OnboardingStage.Complete, vm.Stage);
+    }
+
+    [Fact]
     public async Task LoadFailure_IsNotCompletion_AndRetryLoadsWithoutRedownloading()
     {
         var host = new FakeHost
@@ -1102,6 +1190,7 @@ public sealed class OnboardingViewModelTests
         public List<IModel> Downloaded { get; } = [];
         public List<IModel> Loaded { get; } = [];
         public List<string> ServerStarts { get; } = [];
+        public List<ulong> DiskChecks { get; } = [];
 
         public Func<InstallAttemptOptions, IProgress<InstallOutput>?, Task<InstallRunResult>> Install
             = (options, _) => Task.FromResult(InstallSuccess(options));
@@ -1113,6 +1202,8 @@ public sealed class OnboardingViewModelTests
         public Func<IReadOnlyList<OnboardingModelCard>> Cards = () => [CardA, CardB];
         public bool ServerStartResult = true;
         public bool OpenDownloadPageResult = true;
+        public Func<ulong, (bool Enough, long FreeBytes)> Disk = _ => (true, 500_000_000_000);
+        public Func<string, string?, ulong, ModelFitCheck> Fit = (_, _, _) => new ModelFitCheck(true, "");
         public Func<IModel, IProgress<ModelDownloadProgress>?, Task<bool>> Download = (model, progress) =>
         {
             progress?.Report(new ModelDownloadProgress(
@@ -1177,6 +1268,18 @@ public sealed class OnboardingViewModelTests
 
         public Task<IReadOnlyList<OnboardingModelCard>> LoadModelCardsAsync(CancellationToken cancel)
             => Task.FromResult(Cards());
+
+        public bool HasEnoughDiskSpace(ulong sizeBytes, out long freeBytes)
+        {
+            DiskChecks.Add(sizeBytes);
+            var (enough, free) = Disk(sizeBytes);
+            freeBytes = free;
+            return enough;
+        }
+
+        public Task<ModelFitCheck> CheckModelFitAsync(
+            string parameters, string? quant, ulong sizeBytes, CancellationToken cancel)
+            => Task.FromResult(Fit(parameters, quant, sizeBytes));
 
         public Task<bool> DownloadModelAsync(
             IModel model, IProgress<ModelDownloadProgress>? progress, CancellationToken cancel)

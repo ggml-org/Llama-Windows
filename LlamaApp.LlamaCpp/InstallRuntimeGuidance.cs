@@ -99,7 +99,23 @@ public static class InstallRuntimeGuidance
         { "hip", "rocm", "radeon", "amdgpu" };
 
     /// <summary>
-    /// Classifies installer stdout/stderr text: a lone set of NVIDIA/CUDA
+    /// The installers' explicit vendor-detection lines, matched as
+    /// case-insensitive substrings of the raw output.
+    /// </summary>
+    private const string NvidiaDetectionLine = "NVIDIA GPU detected";
+    private const string AmdDetectionLine = "AMD GPU detected";
+
+    /// <summary>
+    /// Classifies installer stdout/stderr text. The installers' explicit
+    /// detection lines take precedence over the token-root hints, because
+    /// probe noise precedes the detection line: install.ps1 probes CUDA before
+    /// ROCm, so an AMD machine's output also prints "Probing CUDA…" and would
+    /// otherwise match both vendors' root sets. "NVIDIA GPU detected" is
+    /// <see cref="RuntimeVendor.Nvidia"/> and "AMD GPU detected" is
+    /// <see cref="RuntimeVendor.Amd"/> (case-insensitive substring of the raw
+    /// output); both lines together are contradictory and stay
+    /// <see cref="RuntimeVendor.Unknown"/>. Only when neither detection line
+    /// is present do the token-root hints apply: a lone set of NVIDIA/CUDA
     /// hints is <see cref="RuntimeVendor.Nvidia"/>, a lone set of
     /// AMD/HIP/ROCm hints is <see cref="RuntimeVendor.Amd"/>. Unknown wording,
     /// no hint at all, or BOTH vendors' hints (e.g. "no CUDA or HIP runtime
@@ -107,12 +123,22 @@ public static class InstallRuntimeGuidance
     /// both choices instead of guessing.
     /// </summary>
     public static RuntimeVendor ClassifyOutput(string? installerOutput)
-        => (HasNvidiaHint(installerOutput), HasAmdHint(installerOutput)) switch
+    {
+        var nvidia = installerOutput?.Contains(NvidiaDetectionLine, StringComparison.OrdinalIgnoreCase) == true;
+        var amd = installerOutput?.Contains(AmdDetectionLine, StringComparison.OrdinalIgnoreCase) == true;
+        if (!nvidia && !amd)
+        {
+            nvidia = HasNvidiaHint(installerOutput);
+            amd = HasAmdHint(installerOutput);
+        }
+
+        return (nvidia, amd) switch
         {
             (true, false) => RuntimeVendor.Nvidia,
             (false, true) => RuntimeVendor.Amd,
             _ => RuntimeVendor.Unknown,
         };
+    }
 
     /// <summary>
     /// The vendor's download page for a "get the runtime from the vendor"
