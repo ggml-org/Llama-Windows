@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System.Text.Json;
 using Xunit;
 using LlamaApp.Common;
@@ -15,7 +16,9 @@ namespace LlamaApp.LlamaCpp.Tests;
 /// repo in different quants don't cross-terminate each other.
 /// <para>Also covers the terminal-state classification the SSE-less download
 /// fallback polls the model list with
-/// (<c>LlamaManager.TryClassifyDownloadPoll</c>).</para>
+/// (<c>LlamaManager.TryClassifyDownloadPoll</c>), and the download-start
+/// POST's internal deadline, which must surface as an explicit failure —
+/// never as a caller-visible cancellation.</para>
 /// </summary>
 public class LlamaManagerDownloadTests
 {
@@ -99,6 +102,48 @@ public class LlamaManagerDownloadTests
     {
         Assert.True(LlamaManager.TryClassifyDownloadPoll(null, out var success));
         Assert.False(success);
+    }
+
+    // ---- Bounded download POST: internal deadline vs caller cancellation ----
+
+    [Fact]
+    public async Task Download_Post_Budget_Expiry_Is_A_Failure_Not_A_Cancellation()
+    {
+        using var client = Client(new StallUntilCanceledHandler());
+        var reports = new Collector();
+
+        // The internal budget expires while the caller's token stays live —
+        // the outcome must be an explicit failure naming the timeout, not an
+        // OperationCanceledException indistinguishable from a user cancel.
+        var ok = await LlamaManager.TryPostDownloadAsync(
+            client, "ggml-org/gemma-3-4b-it-GGUF:Q4_0",
+            new StringContent("{}"), TimeSpan.FromMilliseconds(25),
+            reports, CancellationToken.None);
+
+        Assert.False(ok);
+        var failure = Assert.Single(reports.Reports);
+        Assert.True(failure.Failed);
+        Assert.False(failure.Done);
+        Assert.Contains("Timed out", failure.Message);
+    }
+
+    [Fact]
+    public async Task Download_Post_Caller_Cancellation_Still_Throws()
+    {
+        using var client = Client(new StallUntilCanceledHandler());
+        // An explicitly canceled caller token — deterministic caller
+        // cancellation, no timer racing the internal budget (whose expiry must
+        // never be mistaken for it).
+        var cancel = new CancellationToken(canceled: true);
+        var reports = new Collector();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LlamaManager.TryPostDownloadAsync(
+                client, "ggml-org/gemma-3-4b-it-GGUF:Q4_0",
+                new StringContent("{}"), TimeSpan.FromSeconds(5),
+                reports, cancel));
+
+        Assert.Empty(reports.Reports);
     }
 
     [Fact]
@@ -186,5 +231,30 @@ public class LlamaManagerDownloadTests
     {
         using var doc = JsonDocument.Parse(json);
         return aggregate.Observe("a/b", doc.RootElement);
+    }
+
+    private static HttpClient Client(HttpMessageHandler handler) => new(handler)
+    {
+        BaseAddress = new Uri("http://127.0.0.1:9932"),
+        Timeout = Timeout.InfiniteTimeSpan,
+    };
+
+    /// <summary>A handler that never answers until its token cancels it.</summary>
+    private sealed class StallUntilCanceledHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("Unreachable");
+        }
+    }
+
+    /// <summary>Records reports synchronously (Progress&lt;T&gt; would post them
+    /// to the thread pool and race the assertions).</summary>
+    private sealed class Collector : IProgress<ModelDownloadProgress>
+    {
+        public List<ModelDownloadProgress> Reports { get; } = new();
+        public void Report(ModelDownloadProgress value) => Reports.Add(value);
     }
 }

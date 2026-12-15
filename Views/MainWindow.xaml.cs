@@ -1276,11 +1276,16 @@ namespace LlamaApp.Views
                 else
                     queue.TryEnqueue(Complete);
             }
-            catch (Exception ex) when (ex is OperationCanceledException || cts.IsCancellationRequested)
+            catch (Exception) when (cts.IsCancellationRequested)
             {
-                // User canceled from the row's cancel button, or paused by
-                // clicking the ring. The filter also covers a transport
-                // exception racing cancellation; neither case is a failure.
+                // Genuine user cancellation only (the row's cancel button, a
+                // pause click, or a transport exception racing one) — none of
+                // them is a failure. Internal deadlines are NOT cancellation:
+                // DownloadModelAsync reports them as explicit failures and
+                // returns false (Complete()'s failure path keeps the pending
+                // first-download row and marks it not-downloading), and an OCE
+                // that still escaped with the token live falls through to the
+                // failure path below instead of deleting the row here.
                 // The server has already been asked to abort (see
                 // DownloadModelAsync). A cancel of a first-time
                 // download removes the row from the installed list (no file

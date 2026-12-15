@@ -3594,30 +3594,14 @@ public sealed class LlamaManager
         using var sseCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
 
         // POST the model name to /models — the server starts the download.
+        // The bounded POST reports every non-cancel failure itself (including
+        // its own deadline — see TryPostDownloadAsync); only genuine caller
+        // cancellation throws out of it.
         var payload = BuildModelRequestBody(modelName);
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-        try
+        if (!await TryPostDownloadAsync(_http, modelName, content, DownloadPostTimeout, progress, cancel))
         {
-            using var budget = WithTimeout(TimeSpan.FromSeconds(30), cancel);
-            using var postResp = await _http.PostAsync("/models", content, budget.Token);
-            if (!postResp.IsSuccessStatusCode)
-            {
-                var body = await postResp.Content.ReadAsStringAsync(cancel);
-                await sseCts.CancelAsync();
-                progress?.Report(new ModelDownloadProgress(
-                    modelName, 0, 0, Done: false, Failed: true,
-                    Message: $"Server rejected the request ({(int)postResp.StatusCode}): {body}",
-                    HttpStatus: (int)postResp.StatusCode));
-                return false;
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            Log.Error(ex, "download POST threw");
             await sseCts.CancelAsync();
-            progress?.Report(new ModelDownloadProgress(
-                modelName, 0, 0, Done: false, Failed: true, Message: ex.Message,
-                ExceptionType: ex.GetType().Name));
             return false;
         }
 
@@ -3712,6 +3696,67 @@ public sealed class LlamaManager
             Log.Warn($"SSE stream ended before a terminal download event for {modelName}");
 
         return success;
+    }
+
+    // Per-call time budget for the download-start POST (the shared client runs
+    // with an infinite timeout — see WithTimeout).
+    private static readonly TimeSpan DownloadPostTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Sends the bounded <c>POST /models</c> that starts a download and maps
+    /// every outcome onto the caller's progress/result channels: a rejection
+    /// reports its HTTP status and body, a fault its message/type, and an
+    /// expired <paramref name="budget"/> an explicit failure naming the
+    /// timeout. Internal for deterministic transport-timeout regression tests.
+    ///
+    /// <para>An expired budget is an internal deadline, NOT a user cancel: it
+    /// must never surface as <see cref="OperationCanceledException"/>, or
+    /// callers cannot tell a slow server from the user pressing Cancel. Only
+    /// genuine caller cancellation (the token requested) still throws.</para>
+    /// </summary>
+    /// <returns><c>true</c> when the server accepted the request (2xx);
+    /// <c>false</c> after the failure was reported through
+    /// <paramref name="progress"/>.</returns>
+    internal static async Task<bool> TryPostDownloadAsync(
+        HttpClient http,
+        string modelName,
+        HttpContent content,
+        TimeSpan budget,
+        IProgress<ModelDownloadProgress>? progress,
+        CancellationToken cancel)
+    {
+        try
+        {
+            using var timeout = WithTimeout(budget, cancel);
+            using var resp = await http.PostAsync("/models", content, timeout.Token);
+            if (resp.IsSuccessStatusCode) return true;
+
+            var body = await resp.Content.ReadAsStringAsync(cancel);
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: true,
+                Message: $"Server rejected the request ({(int)resp.StatusCode}): {body}",
+                HttpStatus: (int)resp.StatusCode));
+            return false;
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            // The POST budget expired with the caller's token still live —
+            // an explicit failure naming the timeout, never an escaped OCE
+            // that reads as "the user canceled".
+            Log.Warn($"download POST for {modelName} timed out after {budget.TotalSeconds:0.#}s");
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: true,
+                Message: $"Timed out after {budget.TotalSeconds:0.#}s waiting for the server to accept the download"));
+            return false;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Error(ex, "download POST threw");
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: true, Message: ex.Message,
+                ExceptionType: ex.GetType().Name));
+            return false;
+        }
     }
 
     /// <summary>
@@ -4114,6 +4159,15 @@ public sealed class LlamaManager
             
             return resp.IsSuccessStatusCode;
         }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            // The 30s per-call budget expired while the caller's token stayed
+            // live: an internal deadline, surfaced as this request's failure —
+            // never as an OperationCanceledException a caller would read as
+            // "the user canceled".
+            Log.Warn($"model unload request timed out for {model.ServerModelId}");
+            return false;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Error(ex, "model unload request threw");
@@ -4153,6 +4207,15 @@ public sealed class LlamaManager
                 Log.Warn($"server rejected model delete ({(int)resp.StatusCode})");
             }
             return resp.IsSuccessStatusCode;
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            // The 30s per-call budget expired while the caller's token stayed
+            // live: an internal deadline, surfaced as this request's failure —
+            // never as an OperationCanceledException a caller would read as
+            // "the user canceled".
+            Log.Warn($"model delete request timed out for {model.ServerModelId}");
+            return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
