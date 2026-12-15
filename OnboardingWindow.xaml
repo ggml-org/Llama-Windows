@@ -547,6 +547,11 @@
             <StackPanel Orientation="Horizontal"
                         Spacing="8"
                         HorizontalAlignment="Right">
+                <Button Content="Choose a different model"
+                        Padding="24,10"
+                        Visibility="{x:Bind ViewModel.ShowChooseDifferentModel, Mode=OneWay}"
+                        Click="ChooseDifferentModel_Click"
+                        ToolTipService.ToolTip="Back to the model list — pick a different one" />
                 <Button Content="Try again"
                         Padding="24,10"
                         Visibility="{x:Bind ViewModel.ShowModelRetry, Mode=OneWay}"

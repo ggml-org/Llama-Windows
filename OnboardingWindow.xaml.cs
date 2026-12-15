@@ -181,6 +181,9 @@ namespace LlamaApp.Views
         private void RetryModel_Click(object sender, RoutedEventArgs e)
             => _ = ViewModel.RetryModelAsync();
 
+        private void ChooseDifferentModel_Click(object sender, RoutedEventArgs e)
+            => _ = ViewModel.ChooseDifferentModelAsync();
+
         private void Finish_Click(object sender, RoutedEventArgs e)
             => Close();
 

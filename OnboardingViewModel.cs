@@ -134,7 +134,9 @@ public sealed record OnboardingLogLine(string Text, bool IsError)
 /// collection change) runs through the injected <c>dispatch</c> (the window
 /// passes a UI-thread marshal; tests pass nothing and run inline, keeping
 /// them deterministic). Busy-guarded commands refuse double-taps at entry,
-/// and cancellation — a closed window — is a paused state, never an
+/// and the guard is released only after the attempt's queued UI updates have
+/// applied — a command arriving in the dispatch gap never runs against a
+/// stale stage. Cancellation — a closed window — is a paused state, never an
 /// error.</para>
 /// </summary>
 public sealed class OnboardingViewModel : INotifyPropertyChanged
@@ -152,7 +154,8 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
 
     // Synchronous double-tap guard: flips immediately (independent of when the
     // dispatch runs), so a second click while one operation is queued/running
-    // is refused before any host call happens.
+    // is refused before any host call happens. The release waits for the
+    // attempt's queued UI updates instead (see EndBusy).
     private int _busy;
 
     private bool _firstAttemptCompleted;
@@ -218,6 +221,7 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             OnPropertyChanged(nameof(CanSelectModel));
             OnPropertyChanged(nameof(ShowCompletion));
             OnPropertyChanged(nameof(ShowModelRetry));
+            OnPropertyChanged(nameof(ShowChooseDifferentModel));
         }
     }
 
@@ -240,6 +244,7 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             OnPropertyChanged(nameof(ShowModelPage));
             OnPropertyChanged(nameof(ShowPrimaryAction));
             OnPropertyChanged(nameof(ShowModelRetry));
+            OnPropertyChanged(nameof(ShowChooseDifferentModel));
         }
     }
 
@@ -483,6 +488,14 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             or OnboardingStage.DownloadFailed
             or OnboardingStage.LoadFailed;
 
+    /// <summary>
+    /// True while a download/load failure offers the way back to the card
+    /// choice ("Choose a different model") beside the retry.
+    /// </summary>
+    public bool ShowChooseDifferentModel => OnModelPage &&
+        Stage is OnboardingStage.DownloadFailed
+            or OnboardingStage.LoadFailed;
+
     /// <summary>Card selection is offered exactly while the choice is open and nothing is running.</summary>
     public bool CanSelectModel => Stage == OnboardingStage.ChoosingModel && !IsBusy;
 
@@ -707,6 +720,48 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
     };
 
     /// <summary>
+    /// The model-page "choose a different model": the way out of
+    /// <see cref="OnboardingStage.DownloadFailed"/>/<see cref="OnboardingStage.LoadFailed"/>
+    /// back to the card choice — with the already-loaded cards (re-fetched
+    /// only when the card list is gone). A selection, never a completion:
+    /// nothing here ends the onboarding, and the retry beside it keeps
+    /// repeating the failed card. A no-op outside the two failure stages, and
+    /// busy-guarded like every command that runs work (also refusing a click
+    /// that races a retry already in flight). The guard outlives the queued
+    /// chooser transition (<see cref="EndBusy"/>): it releases only once the
+    /// transition has applied, so neither a retry nor a selection runs against
+    /// the stale failure stage in the dispatch gap.
+    /// </summary>
+    public async Task ChooseDifferentModelAsync()
+    {
+        if (Stage is not (OnboardingStage.DownloadFailed or OnboardingStage.LoadFailed)) return;
+        if (!TryBeginBusy()) return;
+        try
+        {
+            if (_cards.Count == 0)
+            {
+                // The card list is gone: the choice needs cards — fetch them
+                // again through the catalog's own path (visible error + retry
+                // if the catalog fails now).
+                await LoadCardsCoreAsync();
+                return;
+            }
+            Dispatch(() =>
+            {
+                Stage = OnboardingStage.ChoosingModel;
+                ShowCards = true;
+                ShowOverlay = false;
+                ShowModelProgress = false;
+                ErrorTitle = "";
+                ErrorText = "";
+                StatusText = ChoosingModelStatus;
+                DetailText = ChoosingModelDetail;
+            });
+        }
+        finally { EndBusy(); }
+    }
+
+    /// <summary>
     /// Cancels whatever is in flight (the window closing): the in-flight
     /// operation lands in <see cref="OnboardingStage.Cancelled"/> — paused,
     /// never presented as a failure. Only the active attempt is cancelled;
@@ -863,6 +918,10 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
         await LoadCardsCoreAsync();
     }
 
+    private const string ChoosingModelStatus = "Choose your first model";
+    private const string ChoosingModelDetail =
+        "It downloads to this PC and loads into the local server — you can swap models later.";
+
     private async Task LoadCardsCoreAsync()
     {
         Dispatch(() =>
@@ -915,8 +974,8 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             Stage = OnboardingStage.ChoosingModel;
             Cards = cards;
             ShowCards = true;
-            StatusText = "Choose your first model";
-            DetailText = "It downloads to this PC and loads into the local server — you can swap models later.";
+            StatusText = ChoosingModelStatus;
+            DetailText = ChoosingModelDetail;
         });
     }
 
@@ -1031,6 +1090,12 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
             DetailText = "Handing the model to the local server.";
             ErrorTitle = "";
             ErrorText = "";
+            // The load presents itself alone: the card grid is hidden and the
+            // overlay guidance on — a load retry must never leave the
+            // chooser's cards on screen beside the load or the completion
+            // that follows it.
+            ShowCards = false;
+            ShowOverlay = true;
             ShowModelProgress = true;
             ModelProgressFraction = 0;
             // Loading reports a fraction of its own — the download's
@@ -1338,16 +1403,29 @@ public sealed class OnboardingViewModel : INotifyPropertyChanged
         return true;
     }
 
+    /// <summary>
+    /// Ends the attempt and releases the busy guard — but only after the
+    /// attempt's own UI updates have applied. The release runs as one more
+    /// dispatched action, queued behind every transition the attempt
+    /// dispatched (the dispatch is FIFO), so <see cref="Stage"/> is already
+    /// final when the next command can pass the guard again. The production
+    /// marshal queues even from the UI thread (the window dispatches through
+    /// <c>DispatcherQueue.TryEnqueue</c>): released eagerly, the guard would
+    /// be free for a whole dispatcher hop while the stage still showed the
+    /// old failure — a retry or selection in that gap would start work on the
+    /// stale model. With the default inline dispatch the release is
+    /// immediate, so tests stay synchronous.
+    /// </summary>
     private void EndBusy()
     {
-        Interlocked.Exchange(ref _busy, 0);
-        lock (_cancelGate)
-        {
-            _attemptCancellation?.Dispose();
-            _attemptCancellation = null;
-        }
         Dispatch(() =>
         {
+            Interlocked.Exchange(ref _busy, 0);
+            lock (_cancelGate)
+            {
+                _attemptCancellation?.Dispose();
+                _attemptCancellation = null;
+            }
             OnPropertyChanged(nameof(IsBusy));
             OnPropertyChanged(nameof(CanRunPrimaryAction));
             OnPropertyChanged(nameof(CanSelectModel));

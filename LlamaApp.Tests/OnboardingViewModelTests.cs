@@ -25,7 +25,10 @@ namespace LlamaApp.Tests;
 /// cancellation is a pause, never a failure,
 /// while a request timeout is a retryable failure — never a fake
 /// cancellation that dead-ends the page; completion is claimed only once the
-/// server reports the model resident; double-taps
+/// server reports the model resident; "choose a different model" restores the
+/// card choice from either failure stage without completing and holds the
+/// busy guard until its queued transition applies, so a retry in the dispatch
+/// gap never starts work on the old model; double-taps
 /// are refused; and the "Open download page" action opens the guidance's
 /// vendor page for the clicked choice from the retained streams, refusing
 /// every state but the runtime recovery.
@@ -74,6 +77,17 @@ public sealed class OnboardingViewModelTests
         => Assert.Matches(
             $@"(?<!\d){exitCode}(?!\d)",
             vm.ErrorTitle + "\n" + vm.StatusText);
+
+    /// <summary>Runs the queued UI updates in order, as the production dispatcher would.</summary>
+    private static void Drain(List<Action> queued)
+    {
+        while (queued.Count > 0)
+        {
+            var batch = queued.ToArray();
+            queued.Clear();
+            foreach (var update in batch) update();
+        }
+    }
 
     // ---- Page 1: install environment selection and recovery ----
 
@@ -912,6 +926,129 @@ public sealed class OnboardingViewModelTests
         Assert.Single(host.Downloaded); // the retry reloads the downloaded model
         Assert.Equal(OnboardingStage.Complete, vm.Stage);
         Assert.True(vm.ShowCompletion);
+    }
+
+    // ---- "Choose a different model": back to the cards, never a completion ----
+
+    [Fact]
+    public async Task ChooseDifferentModel_RestoresTheSelection_FromBothFailureStages_WithoutCompleting()
+    {
+        await AssertRestoresSelection(failDownload: true);
+        await AssertRestoresSelection(failDownload: false);
+
+        async Task AssertRestoresSelection(bool failDownload)
+        {
+            var host = new FakeHost();
+            if (failDownload) host.Download = (_, _) => Task.FromResult(false);
+            else host.Load = (_, _) => Task.FromResult(false);
+            var vm = new OnboardingViewModel(host);
+            await vm.StartSetupAsync();
+            await vm.SelectCardAsync(vm.Cards[0]);
+
+            Assert.Equal(
+                failDownload ? OnboardingStage.DownloadFailed : OnboardingStage.LoadFailed,
+                vm.Stage);
+            Assert.True(vm.ShowChooseDifferentModel);
+
+            await vm.ChooseDifferentModelAsync();
+
+            // The card choice is back — failure surface cleared, nothing
+            // running — and this is a selection, never a completion.
+            Assert.Equal(OnboardingStage.ChoosingModel, vm.Stage);
+            Assert.True(vm.ShowCards);
+            Assert.True(vm.CanSelectModel);
+            Assert.False(vm.ShowCompletion);
+            Assert.False(vm.HasError);
+            Assert.False(vm.ShowOverlay);
+            Assert.False(vm.ShowModelProgress);
+            // The choose action itself started no work on the failed card.
+            Assert.Single(host.Downloaded);
+            Assert.Equal(failDownload ? 0 : 1, host.Loaded.Count);
+
+            // Selection works again and completes through the ordinary path.
+            host.Download = (_, _) => Task.FromResult(true);
+            host.Load = (_, _) => Task.FromResult(true);
+            await vm.SelectCardAsync(vm.Cards[1]);
+
+            Assert.Equal(OnboardingStage.Complete, vm.Stage);
+            Assert.Equal(CardB.ModelId, host.Loaded.Last().ServerModelId);
+        }
+    }
+
+    [Fact]
+    public async Task ChooseDifferentModel_QueuedTransition_ARetryInTheDispatchGap_StartsNoWorkOnTheOldModel()
+    {
+        // Production marshals every UI update through the dispatch, which
+        // queues even from the UI thread: the ChoosingModel transition lands a
+        // dispatcher hop after ChooseDifferentModelAsync returns. In that gap
+        // the stage still reads the failure — a retry or a selection there
+        // must start no work on the old model.
+        var queued = new List<Action>();
+        var host = new FakeHost { Load = (_, _) => Task.FromResult(false) };
+        var vm = new OnboardingViewModel(host, queued.Add);
+
+        await vm.StartSetupAsync();
+        Drain(queued);
+        await vm.SelectCardAsync(vm.Cards[0]); // downloads CardA, its load fails
+        Drain(queued);
+        Assert.Equal(OnboardingStage.LoadFailed, vm.Stage);
+
+        await vm.ChooseDifferentModelAsync(); // transition queued, not applied yet
+        Assert.Equal(OnboardingStage.LoadFailed, vm.Stage); // the gap is real
+
+        await vm.RetryModelAsync();
+        await vm.SelectCardAsync(vm.Cards[0]);
+        Assert.Single(host.Downloaded);
+        Assert.Single(host.Loaded); // only the original failed load — no stale work
+
+        Drain(queued);
+
+        // With the transition applied the selection is restored — without
+        // completing — and the retry is the chooser's own no-op.
+        Assert.Equal(OnboardingStage.ChoosingModel, vm.Stage);
+        Assert.True(vm.ShowCards);
+        Assert.False(vm.ShowCompletion);
+        Assert.False(vm.IsBusy);
+
+        await vm.RetryModelAsync();
+        Assert.Single(host.Loaded);
+
+        // A fresh selection completes through the ordinary path — for the new
+        // card, never the failed one.
+        host.Load = (_, _) => Task.FromResult(true);
+        await vm.SelectCardAsync(vm.Cards[1]);
+        Drain(queued);
+
+        Assert.Equal(OnboardingStage.Complete, vm.Stage);
+        Assert.False(vm.ShowCards); // never cards beside the completion
+        Assert.Equal(CardB.ModelId, host.Loaded.Last().ServerModelId);
+    }
+
+    [Fact]
+    public async Task LoadRetry_NeverShowsTheChooserCards_BesideTheLoadOrTheCompletion()
+    {
+        var host = new FakeHost { Load = (_, _) => Task.FromResult(false) };
+        var vm = new OnboardingViewModel(host);
+        await vm.StartSetupAsync();
+        await vm.SelectCardAsync(vm.Cards[0]); // downloads CardA, its load fails
+        await vm.ChooseDifferentModelAsync();  // back to the cards
+        Assert.True(vm.ShowCards);
+
+        // A load retry that runs while the chooser is up must hide the cards
+        // for the load itself — never showing them beside the load, nor
+        // beside the completion that follows it.
+        var cardsDuringLoad = true;
+        host.Load = (_, _) =>
+        {
+            cardsDuringLoad = vm.ShowCards;
+            return Task.FromResult(true);
+        };
+        await vm.RetryLoadAsync();
+
+        Assert.False(cardsDuringLoad);
+        Assert.Equal(OnboardingStage.Complete, vm.Stage);
+        Assert.True(vm.ShowCompletion);
+        Assert.False(vm.ShowCards);
     }
 
     // ---- Cancellation and double-taps ----
