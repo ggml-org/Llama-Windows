@@ -409,6 +409,47 @@ public sealed class Settings
     }
 
     /// <summary>
+    /// Commits a validated settings-window draft: copies every field the
+    /// settings window edits (token, cache directory, port, listen address,
+    /// API-key requirement and key, idle unload, model cap, KV cache types,
+    /// serve arguments, startup hint, model folders) from
+    /// <paramref name="draft"/> into this instance — and nothing else. State
+    /// the window never touches (onboarding / tray-hint flags, per-model
+    /// context lengths and speculative types, the DPAPI blobs
+    /// <see cref="Save"/> maintains) keeps its current value. The window
+    /// stages its controls into the draft and validates it BEFORE calling
+    /// this, so a rejected or cancelled save never reaches the singleton —
+    /// without this staging a failed save left half-applied values here that
+    /// an unrelated later <see cref="Save"/> (e.g. a per-model context-length
+    /// change) would persist as if the user had confirmed them.
+    ///
+    /// <para><see cref="ModelFolders"/> is replaced IN PLACE under its lock:
+    /// the list is shared by reference with <see cref="Llama.LlamaManager"/>
+    /// and scanned from background threads, so its identity must not change
+    /// and a racing scan must not observe a half-written list.</para>
+    /// </summary>
+    internal void ApplyEditableFrom(Settings draft)
+    {
+        HuggingFaceToken = draft.HuggingFaceToken;
+        CacheDirectory = draft.CacheDirectory;
+        ServerPort = draft.ServerPort;
+        ListenAddress = draft.ListenAddress;
+        RequireServerApiKey = draft.RequireServerApiKey;
+        ServerApiKey = draft.ServerApiKey;
+        IdleUnloadSeconds = draft.IdleUnloadSeconds;
+        MaxLoadedModels = draft.MaxLoadedModels;
+        CacheTypeK = draft.CacheTypeK;
+        CacheTypeV = draft.CacheTypeV;
+        CustomServeArguments = draft.CustomServeArguments;
+        LaunchAtStartup = draft.LaunchAtStartup;
+        lock (ModelFolders)
+        {
+            ModelFolders.Clear();
+            ModelFolders.AddRange(draft.ModelFolders);
+        }
+    }
+
+    /// <summary>
     /// Persists the current values to <c>settings.json</c> with the Hugging
     /// Face token and the server API key DPAPI-protected. Best-effort: a
     /// failure (e.g. disk full) is swallowed and returns false rather than
