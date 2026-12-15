@@ -822,6 +822,17 @@ public sealed class LlamaManager
     public event EventHandler? StateChanged;
 
     /// <summary>
+    /// Raised by <see cref="ApplyLaunchSettings"/> whenever the live launch
+    /// settings change — the endpoint (port, listen address, API key) and/or
+    /// the launch flags and launch environment. Subscribers that cache values
+    /// derived from them (the chat overlay's WebView2 authorization filter)
+    /// re-read the new snapshot on it. Handler throws are logged and swallowed
+    /// (same rule as <see cref="ModelsChanged"/>): the apply must complete
+    /// regardless.
+    /// </summary>
+    public event EventHandler? LaunchSettingsChanged;
+
+    /// <summary>
     /// Raised by the supervisor loop (see <see cref="SupervisorLoopAsync"/>) on a
     /// background thread with a fresh <c>GET /models</c> snapshot while the server
     /// is <see cref="ServerState.Running"/>. Publishing is change-gated: the event
@@ -990,6 +1001,8 @@ public sealed class LlamaManager
         CacheTypeK = next.CacheTypeK;
         CacheTypeV = next.CacheTypeV;
         CustomServeArguments = next.CustomServeArguments;
+        try { LaunchSettingsChanged?.Invoke(this, EventArgs.Empty); }
+        catch (Exception ex) { Log.Warn(ex, "LaunchSettingsChanged handler threw"); }
         return true;
     }
 
