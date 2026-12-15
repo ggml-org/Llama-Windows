@@ -1,4 +1,6 @@
+using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Text.Json;
 using Xunit;
 using LlamaApp.Common;
@@ -16,12 +18,33 @@ namespace LlamaApp.LlamaCpp.Tests;
 /// repo in different quants don't cross-terminate each other.
 /// <para>Also covers the terminal-state classification the SSE-less download
 /// fallback polls the model list with
-/// (<c>LlamaManager.TryClassifyDownloadPoll</c>), and the download-start
-/// POST's internal deadline, which must surface as an explicit failure —
-/// never as a caller-visible cancellation.</para>
+/// (<c>LlamaManager.TryClassifyDownloadPoll</c>), the poll's one-step
+/// decision (<c>LlamaManager.ClassifyDownloadPollStep</c>) and its one-shot
+/// fetch (<c>LlamaManager.FetchModelsForPollAsync</c>) — a transient fetch
+/// failure keeps the poll waiting (bounded by the failure cap), an absent
+/// entry is terminal only after a prior listing or the never-listed window,
+/// a failed fetch is never folded into an empty model list and only HTTP 200
+/// speaks for the list at all, and a caller cancellation propagates as a
+/// cancellation while the fetch's own budget expiring is just a failed fetch
+/// — and the download-start POST's internal deadline, which must surface as
+/// an explicit failure — never as a caller-visible cancellation.</para>
 /// </summary>
-public class LlamaManagerDownloadTests
+public class LlamaManagerDownloadTests : IDisposable
 {
+    private readonly List<IDisposable> _disposables = [];
+    private readonly List<string> _tempDirs = [];
+
+    public void Dispose()
+    {
+        foreach (var disposable in _disposables) disposable.Dispose();
+        foreach (var dir in _tempDirs)
+        {
+            try { Directory.Delete(dir, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
     [Fact]
     public void Exact_Id_Matches()
         => Assert.True(LlamaManager.SameDownloadModel(
@@ -102,6 +125,319 @@ public class LlamaManagerDownloadTests
     {
         Assert.True(LlamaManager.TryClassifyDownloadPoll(null, out var success));
         Assert.False(success);
+    }
+
+    // ---- Download poll step: one classification of one poll observation ----
+    //
+    // The contract the SSE-less download poll runs on: a FAILED fetch is a
+    // transient condition (keep waiting, bounded by the failure cap — never
+    // folded into "the model list is empty"), an absent entry is terminal only
+    // once the model has been listed before or the never-listed window has
+    // expired, and a listed entry defers to TryClassifyDownloadPoll.
+
+    [Fact]
+    public void Poll_Budgets_Are_Three_Fetch_Failures_And_A_Two_Minute_Never_Listed_Window()
+    {
+        Assert.Equal(3, LlamaManager.DownloadPollMaxFetchFailures);
+        Assert.Equal(TimeSpan.FromSeconds(120), LlamaManager.DownloadPollNeverListedWindow);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void PollStep_Failed_Fetch_Below_The_Cap_Keeps_Waiting(int consecutiveFetchFailures)
+    {
+        var step = LlamaManager.ClassifyDownloadPollStep(
+            fetchSucceeded: false,
+            entry: null,
+            everListed: true,
+            consecutiveFetchFailures,
+            TimeSpan.FromSeconds(30),
+            out var message);
+
+        Assert.Equal(LlamaManager.DownloadPollStep.KeepWaiting, step);
+        Assert.Null(message);
+    }
+
+    [Fact]
+    public void PollStep_Failed_Fetch_At_The_Cap_Is_Lost_Contact()
+    {
+        var step = LlamaManager.ClassifyDownloadPollStep(
+            fetchSucceeded: false,
+            entry: null,
+            everListed: true,
+            consecutiveFetchFailures: 3,
+            TimeSpan.FromSeconds(30),
+            out var message);
+
+        Assert.Equal(LlamaManager.DownloadPollStep.Failed, step);
+        Assert.Contains("Lost contact with the server", message);
+    }
+
+    [Fact]
+    public void PollStep_Successful_Fetch_Absent_After_Listing_Is_Left_The_List()
+    {
+        var step = LlamaManager.ClassifyDownloadPollStep(
+            fetchSucceeded: true,
+            entry: null,
+            everListed: true,
+            consecutiveFetchFailures: 0,
+            TimeSpan.FromSeconds(30),
+            out var message);
+
+        Assert.Equal(LlamaManager.DownloadPollStep.Failed, step);
+        Assert.Contains("left the server's model list", message);
+    }
+
+    [Fact]
+    public void PollStep_Successful_Fetch_Absent_Before_Listing_Within_Window_Keeps_Waiting()
+    {
+        var step = LlamaManager.ClassifyDownloadPollStep(
+            fetchSucceeded: true,
+            entry: null,
+            everListed: false,
+            consecutiveFetchFailures: 0,
+            TimeSpan.FromSeconds(30),
+            out var message);
+
+        Assert.Equal(LlamaManager.DownloadPollStep.KeepWaiting, step);
+        Assert.Null(message);
+    }
+
+    [Theory]
+    [InlineData(120)]
+    [InlineData(300)]
+    public void PollStep_Successful_Fetch_Absent_Before_Listing_After_Window_Is_Never_Appeared(int elapsedSeconds)
+    {
+        var step = LlamaManager.ClassifyDownloadPollStep(
+            fetchSucceeded: true,
+            entry: null,
+            everListed: false,
+            consecutiveFetchFailures: 0,
+            TimeSpan.FromSeconds(elapsedSeconds),
+            out var message);
+
+        Assert.Equal(LlamaManager.DownloadPollStep.Failed, step);
+        Assert.Contains("never appeared", message);
+    }
+
+    [Fact]
+    public void PollStep_Listed_Downloading_Keeps_Waiting()
+    {
+        var step = LlamaManager.ClassifyDownloadPollStep(
+            fetchSucceeded: true,
+            entry: Entry("downloading"),
+            everListed: true,
+            consecutiveFetchFailures: 0,
+            TimeSpan.FromSeconds(30),
+            out var message);
+
+        Assert.Equal(LlamaManager.DownloadPollStep.KeepWaiting, step);
+        Assert.Null(message);
+    }
+
+    [Fact]
+    public void PollStep_Listed_Unloaded_Is_Succeeded()
+    {
+        var step = LlamaManager.ClassifyDownloadPollStep(
+            fetchSucceeded: true,
+            entry: Entry("unloaded"),
+            everListed: true,
+            consecutiveFetchFailures: 0,
+            TimeSpan.FromSeconds(30),
+            out var message);
+
+        Assert.Equal(LlamaManager.DownloadPollStep.Succeeded, step);
+        Assert.Null(message);
+    }
+
+    [Fact]
+    public void PollStep_Listed_Incomplete_Is_Failed()
+    {
+        var step = LlamaManager.ClassifyDownloadPollStep(
+            fetchSucceeded: true,
+            entry: Entry("incomplete"),
+            everListed: true,
+            consecutiveFetchFailures: 0,
+            TimeSpan.FromSeconds(30),
+            out var message);
+
+        Assert.Equal(LlamaManager.DownloadPollStep.Failed, step);
+        Assert.NotNull(message);
+    }
+
+    [Fact]
+    public void PollStep_Listed_Failed_Is_Failed()
+    {
+        var step = LlamaManager.ClassifyDownloadPollStep(
+            fetchSucceeded: true,
+            entry: Entry("unloaded", failed: true),
+            everListed: true,
+            consecutiveFetchFailures: 0,
+            TimeSpan.FromSeconds(30),
+            out var message);
+
+        Assert.Equal(LlamaManager.DownloadPollStep.Failed, step);
+        Assert.NotNull(message);
+    }
+
+    // ---- FetchModelsForPollAsync: the poll's one-shot /models fetch ----
+    //
+    // The Ok flag is the whole point: a failed fetch (no request at all, any
+    // status but exactly 200, an invalid body) must stay distinguishable from
+    // a successful fetch of a genuinely empty model list — the fixed bug
+    // folded the two together and read "no contact" as "nothing downloading".
+    // The fetch's own budget expiring counts as a failed fetch; a caller
+    // cancellation is the only thing that escapes as a throw.
+
+    [Fact]
+    public async Task Poll_Fetch_Without_Running_Server_Makes_No_Request()
+    {
+        var stub = new StubHandler(Response("{\"data\":[]}"));
+        var manager = NewPollManager(stub);
+        SetServerStatus(manager, LlamaManager.ServerState.Stopped);
+
+        var fetch = await manager.FetchModelsForPollAsync(CancellationToken.None);
+
+        Assert.False(fetch.Ok);
+        Assert.Equal(0, stub.RequestCount);
+    }
+
+    [Fact]
+    public async Task Poll_Fetch_Server_Error_Is_Not_Ok()
+    {
+        var stub = new StubHandler(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+        var manager = NewPollManager(stub);
+        SetServerStatus(manager, LlamaManager.ServerState.Running);
+
+        var fetch = await manager.FetchModelsForPollAsync(CancellationToken.None);
+
+        Assert.False(fetch.Ok);
+        Assert.Equal(1, stub.RequestCount);
+    }
+
+    [Theory]
+    [InlineData("{ not json")]
+    [InlineData("{\"oops\":true}")]
+    public async Task Poll_Fetch_Invalid_Body_Is_Not_Ok(string body)
+    {
+        // Malformed JSON and valid JSON without a `data` array are both "not a
+        // models response" — neither may masquerade as an empty model list.
+        var stub = new StubHandler(Response(body));
+        var manager = NewPollManager(stub);
+        SetServerStatus(manager, LlamaManager.ServerState.Running);
+
+        var fetch = await manager.FetchModelsForPollAsync(CancellationToken.None);
+
+        Assert.False(fetch.Ok);
+    }
+
+    [Fact]
+    public async Task Poll_Fetch_Empty_Model_List_Is_Ok()
+    {
+        var stub = new StubHandler(Response("{\"data\":[]}"));
+        var manager = NewPollManager(stub);
+        SetServerStatus(manager, LlamaManager.ServerState.Running);
+
+        var fetch = await manager.FetchModelsForPollAsync(CancellationToken.None);
+
+        Assert.True(fetch.Ok);
+        Assert.Empty(fetch.Models);
+    }
+
+    [Fact]
+    public async Task Poll_Fetch_Valid_Model_List_Is_Ok_With_Model()
+    {
+        var stub = new StubHandler(Response("""
+            {"data":[{"id":"ggml-org/gemma-3-4b-it-GGUF:Q4_0","status":{"value":"unloaded","failed":false}}]}
+            """));
+        var manager = NewPollManager(stub);
+        SetServerStatus(manager, LlamaManager.ServerState.Running);
+
+        var fetch = await manager.FetchModelsForPollAsync(CancellationToken.None);
+
+        Assert.True(fetch.Ok);
+        var model = Assert.Single(fetch.Models);
+        Assert.Equal("ggml-org/gemma-3-4b-it-GGUF:Q4_0", model.Id);
+        Assert.Equal("unloaded", model.Status);
+        Assert.Equal("/models", stub.LastPath);
+    }
+
+    [Fact]
+    public async Task Poll_Fetch_202_With_Empty_List_Is_Not_Ok()
+    {
+        // A 2xx is not automatically authoritative: 202 only says the request
+        // was taken — its empty `data` must never be read as "the server
+        // really has no models". Only HTTP 200 speaks for the list.
+        var stub = new StubHandler(Response("{\"data\":[]}", HttpStatusCode.Accepted));
+        var manager = NewPollManager(stub);
+        SetServerStatus(manager, LlamaManager.ServerState.Running);
+
+        var fetch = await manager.FetchModelsForPollAsync(CancellationToken.None);
+
+        Assert.False(fetch.Ok);
+        Assert.Equal(1, stub.RequestCount);
+    }
+
+    [Fact]
+    public async Task Poll_Fetch_206_With_Valid_Body_Is_Not_Ok()
+    {
+        // 206 answers a range request with a fragment; even a perfectly
+        // parseable body is not the whole model list the poll asked for.
+        var stub = new StubHandler(Response("""
+            {"data":[{"id":"ggml-org/gemma-3-4b-it-GGUF:Q4_0","status":{"value":"unloaded","failed":false}}]}
+            """, HttpStatusCode.PartialContent));
+        var manager = NewPollManager(stub);
+        SetServerStatus(manager, LlamaManager.ServerState.Running);
+
+        var fetch = await manager.FetchModelsForPollAsync(CancellationToken.None);
+
+        Assert.False(fetch.Ok);
+        Assert.Equal(1, stub.RequestCount);
+    }
+
+    // ---- Fetch budget vs caller cancellation (mirrors the POST's contract) ----
+
+    [Fact]
+    public async Task Poll_Fetch_Caller_Cancellation_Still_Throws()
+    {
+        // Caller cancellation must surface as a cancellation, never as
+        // Ok=false. A pre-cancelled token makes that deterministic: no timer
+        // races the fetch's own budget.
+        var manager = NewPollManager(new StallUntilCanceledHandler());
+        SetServerStatus(manager, LlamaManager.ServerState.Running);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            manager.FetchModelsForPollAsync(new CancellationToken(canceled: true)));
+    }
+
+    [Fact]
+    public async Task Poll_Fetch_Budget_Overload_Caller_Cancellation_Still_Throws()
+    {
+        // The budget overload carries the same contract: caller cancellation
+        // propagates even with a generous budget still left.
+        var manager = NewPollManager(new StallUntilCanceledHandler());
+        SetServerStatus(manager, LlamaManager.ServerState.Running);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            manager.FetchModelsForPollAsync(
+                TimeSpan.FromSeconds(5), new CancellationToken(canceled: true)));
+    }
+
+    [Fact]
+    public async Task Poll_Fetch_Budget_Expiry_Is_A_Failed_Fetch_Not_A_Cancellation()
+    {
+        // The fetch's own budget expiring while the caller's token stays live
+        // is one failed observation the poll retries — not an escaped
+        // cancellation. The stalled handler never answers until its token
+        // cancels it, so the budget is the only thing that can end the call.
+        var manager = NewPollManager(new StallUntilCanceledHandler());
+        SetServerStatus(manager, LlamaManager.ServerState.Running);
+
+        var fetch = await manager.FetchModelsForPollAsync(
+            TimeSpan.FromMilliseconds(50), CancellationToken.None);
+
+        Assert.False(fetch.Ok);
     }
 
     // ---- Bounded download POST: internal deadline vs caller cancellation ----
@@ -231,6 +567,52 @@ public class LlamaManagerDownloadTests
     {
         using var doc = JsonDocument.Parse(json);
         return aggregate.Observe("a/b", doc.RootElement);
+    }
+
+    /// <summary>Builds a manager whose private <c>_http</c> is the stub — the
+    /// seam <see cref="LlamaManagerPresetRecoveryTests"/> uses: the original
+    /// client is disposed before the replacement is installed, and the
+    /// replacement is disposed (with the temp dir) in
+    /// <see cref="Dispose"/>.</summary>
+    private LlamaManager NewPollManager(HttpMessageHandler handler)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "llama-dlpoll-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        _tempDirs.Add(dir);
+        var manager = new LlamaManager(2276, "127.0.0.1", null,
+            new UserModelOverrides(Path.Combine(dir, UserModelOverrides.FileName)), dir,
+            startSupervisor: false);
+        var client = Client(handler);
+        _disposables.Add(client);
+        var httpField = typeof(LlamaManager).GetField("_http", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        ((HttpClient)httpField.GetValue(manager)!).Dispose();
+        httpField.SetValue(manager, client);
+        return manager;
+    }
+
+    private static void SetServerStatus(LlamaManager manager, LlamaManager.ServerState state)
+        => typeof(LlamaManager).GetProperty(nameof(LlamaManager.ServerStatus))!
+            .SetValue(manager, state);
+
+    private static HttpResponseMessage Response(
+        string body, HttpStatusCode status = HttpStatusCode.OK)
+        => new(status) { Content = new StringContent(body) };
+
+    /// <summary>Answers every request with one canned response, counting the
+    /// requests and remembering the last path so a test can prove a request
+    /// did or did not happen.</summary>
+    private sealed class StubHandler(HttpResponseMessage response) : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+        public string? LastPath { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            LastPath = request.RequestUri?.AbsolutePath;
+            return Task.FromResult(response);
+        }
     }
 
     private static HttpClient Client(HttpMessageHandler handler) => new(handler)

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Linq;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -3777,12 +3778,16 @@ public sealed class LlamaManager
     /// stream could not be opened: the POST has already started the download,
     /// so poll the server's model list (<c>GET /models</c>) about once a second
     /// until it reports a terminal state — see
-    /// <see cref="TryClassifyDownloadPoll"/>. This is only the SSE path's
-    /// degradation; when the stream opens, its event-driven completion
-    /// semantics are unchanged. Cancellation mirrors the SSE path: the
-    /// server-side download is stopped via
-    /// <see cref="CancelServerDownloadAsync"/>, <c>Cancelled</c> is reported,
-    /// and the cancellation propagates to the caller.
+    /// <see cref="ClassifyDownloadPollStep"/>. Each fetch goes through
+    /// <see cref="FetchModelsForPollAsync(CancellationToken)"/>, which keeps a failed fetch
+    /// distinct from an authoritative empty list: a transient error during an
+    /// accepted download backs off (bounded by
+    /// <see cref="DownloadPollMaxFetchFailures"/>) instead of being read as
+    /// "the model is gone". This is only the SSE path's degradation; when the
+    /// stream opens, its event-driven completion semantics are unchanged.
+    /// Cancellation mirrors the SSE path: the server-side download is stopped
+    /// via <see cref="CancelServerDownloadAsync"/>, <c>Cancelled</c> is
+    /// reported, and the cancellation propagates to the caller.
     /// </summary>
     private async Task<bool> PollDownloadToCompletionAsync(
         string modelName,
@@ -3790,37 +3795,45 @@ public sealed class LlamaManager
         CancellationToken cancel)
     {
         var everListed = false;
+        var consecutiveFetchFailures = 0;
+        var stopwatch = Stopwatch.StartNew();
         try
         {
             while (true)
             {
-                // FetchModelsAsync folds a failed fetch (and a caller
-                // cancellation mid-fetch) into a null result; re-asserting
-                // here keeps `cancel` authoritative either way.
                 cancel.ThrowIfCancellationRequested();
-                var models = await FetchModelsAsync(reload: false, cancel) ?? [];
+                var fetch = await FetchModelsForPollAsync(cancel);
+                if (fetch.Ok) consecutiveFetchFailures = 0;
+                else consecutiveFetchFailures++;
+
                 var entry =
-                    models.FirstOrDefault(m => string.Equals(m.Id, modelName, StringComparison.OrdinalIgnoreCase))
-                    ?? models.FirstOrDefault(m => SameDownloadModel(m.Id, modelName));
+                    fetch.Models.FirstOrDefault(m => string.Equals(m.Id, modelName, StringComparison.OrdinalIgnoreCase))
+                    ?? fetch.Models.FirstOrDefault(m => SameDownloadModel(m.Id, modelName));
                 if (entry is not null) everListed = true;
 
-                if (!TryClassifyDownloadPoll(entry, out var success))
+                switch (ClassifyDownloadPollStep(
+                    fetch.Ok, entry, everListed, consecutiveFetchFailures,
+                    stopwatch.Elapsed, out var failureMessage))
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(1), cancel);
-                    continue;
-                }
+                    case DownloadPollStep.Succeeded:
+                        progress?.Report(new ModelDownloadProgress(
+                            modelName, 0, 0, Done: true, Failed: false, Message: "Download complete"));
+                        return true;
 
-                if (success)
-                {
-                    progress?.Report(new ModelDownloadProgress(
-                        modelName, 0, 0, Done: true, Failed: false, Message: "Download complete"));
-                    return true;
-                }
+                    case DownloadPollStep.Failed:
+                        progress?.Report(new ModelDownloadProgress(
+                            modelName, 0, 0, Done: false, Failed: true,
+                            Message: failureMessage));
+                        return false;
 
-                progress?.Report(new ModelDownloadProgress(
-                    modelName, 0, 0, Done: false, Failed: true,
-                    Message: PollFailureMessage(entry, everListed)));
-                return false;
+                    case DownloadPollStep.KeepWaiting:
+                        // A successful fetch retries in 1s; a failed fetch
+                        // retries in 1s the first time and backs off to 2s on
+                        // the second consecutive failure (the third terminates).
+                        var delaySeconds = fetch.Ok || consecutiveFetchFailures <= 1 ? 1 : 2;
+                        await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancel);
+                        break;
+                }
             }
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
@@ -3832,18 +3845,6 @@ public sealed class LlamaManager
                 modelName, 0, 0, Done: false, Failed: false, Message: "Cancelled"));
             throw;
         }
-
-        static string PollFailureMessage(ServerModel? entry, bool everListed) => entry switch
-        {
-            null when !everListed =>
-                "The download never appeared in the server's model list",
-            null =>
-                "The model left the server's model list before the download completed",
-            { IsIncomplete: true } =>
-                "The server reports the download as incomplete (partial files are kept — retry to resume)",
-            _ =>
-                "The server reports the download as failed",
-        };
     }
 
     /// <summary>
@@ -3877,6 +3878,149 @@ public sealed class LlamaManager
         }
         success = !(entry.IsIncomplete || entry.IsFailed);
         return true;
+    }
+
+    /// <summary>
+    /// The poll's verdict for one model-list observation during the SSE-less
+    /// download tracking (see <see cref="PollDownloadToCompletionAsync"/>):
+    /// keep waiting, or a terminal success/failure.
+    /// </summary>
+    internal enum DownloadPollStep { KeepWaiting, Succeeded, Failed }
+
+    /// <summary>
+    /// One poll fetch result: <c>Ok</c> keeps a failed fetch distinct from an
+    /// authoritative (possibly empty) model list — the distinction
+    /// <see cref="FetchModelsAsync"/> deliberately folds away and the reason
+    /// the poll must not use it.
+    /// </summary>
+    internal readonly record struct ModelPollFetch(bool Ok, IReadOnlyList<ServerModel> Models);
+
+    /// <summary>Consecutive failed model-list fetches the poll tolerates before
+    /// concluding the server is lost.</summary>
+    internal const int DownloadPollMaxFetchFailures = 3;
+
+    /// <summary>How long the poll waits for the download to appear in the
+    /// server's model list before concluding it never will.</summary>
+    internal static readonly TimeSpan DownloadPollNeverListedWindow = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// Poll-local <c>GET /models</c> fetch for the download poll: unlike
+    /// <see cref="FetchModelsAsync"/> it never folds a failed fetch into an
+    /// empty list — <c>Ok = false</c> covers non-success status, transport
+    /// errors and unparseable bodies — so one transient 503/timeout cannot
+    /// end an accepted download. It also skips the request entirely when the
+    /// server is not <see cref="ServerState.Running"/> (a failed fetch, not an
+    /// empty answer) and performs none of the reload/preset machinery.
+    ///
+    /// <para>Caller cancellation propagates as
+    /// <see cref="OperationCanceledException"/>; the per-call 10s budget (same
+    /// pattern as <see cref="FetchModelsAsync"/>) expiring with the caller
+    /// token still live is a failed fetch, never an escaped cancellation.</para>
+    /// </summary>
+    internal Task<ModelPollFetch> FetchModelsForPollAsync(CancellationToken cancel)
+        => FetchModelsForPollAsync(TimeSpan.FromSeconds(10), cancel);
+
+    /// <summary>
+    /// <see cref="FetchModelsForPollAsync(CancellationToken)"/> with an
+    /// explicit per-call budget instead of the fixed 10s, so tests can drive
+    /// the expired-budget path without waiting it out.
+    /// </summary>
+    internal async Task<ModelPollFetch> FetchModelsForPollAsync(TimeSpan budget, CancellationToken cancel)
+    {
+        if (ServerStatus != ServerState.Running)
+            return new ModelPollFetch(false, []);
+
+        try
+        {
+            using var timeout = WithTimeout(budget, cancel);
+            using var resp = await _http.GetAsync("/models", timeout.Token);
+            if (resp.StatusCode != HttpStatusCode.OK)
+            {
+                // Only an authoritative 200 counts: a 202/206 (or any other
+                // 2xx) with a parseable body is not a complete model list and
+                // must not end a previously listed download.
+                Log.Warn($"download-poll model fetch failed: HTTP {(int)resp.StatusCode}");
+                return new ModelPollFetch(false, []);
+            }
+            await using var stream = await resp.Content.ReadAsStreamAsync(cancel);
+            var models = await ParseModelsAsync(stream, cancel);
+            return new ModelPollFetch(models is not null, models ?? []);
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            throw; // caller cancellation stays authoritative
+        }
+        catch (Exception ex)
+        {
+            // Transport error, non-OK status, expired budget, or a read
+            // failure — one failed observation, not the end of the download.
+            Log.Warn($"download-poll model fetch failed: {ex.Message}");
+            return new ModelPollFetch(false, []);
+        }
+    }
+
+    /// <summary>
+    /// Pure classification of one poll observation (see
+    /// <see cref="PollDownloadToCompletionAsync"/>): combines the fetch outcome
+    /// with the model-list entry so transient fetch failures keep the download
+    /// alive while genuine terminal states end it. Terminal failure messages
+    /// match the classifier's predecessors verbatim.
+    /// </summary>
+    /// <param name="fetchSucceeded">Whether this observation's
+    /// <see cref="FetchModelsForPollAsync(CancellationToken)"/> got a valid answer.</param>
+    /// <param name="entry">The poll's entry for the download (matched via
+    /// <see cref="SameDownloadModel"/>), or <c>null</c> when not listed.</param>
+    /// <param name="everListed">Whether any earlier observation listed it.</param>
+    /// <param name="consecutiveFetchFailures">Consecutive failed fetches,
+    /// including this one.</param>
+    /// <param name="elapsed">Time since polling began.</param>
+    /// <param name="failureMessage">On <see cref="DownloadPollStep.Failed"/>:
+    /// the message to report; otherwise <c>null</c>.</param>
+    internal static DownloadPollStep ClassifyDownloadPollStep(
+        bool fetchSucceeded, ServerModel? entry, bool everListed,
+        int consecutiveFetchFailures, TimeSpan elapsed, out string? failureMessage)
+    {
+        if (!fetchSucceeded)
+        {
+            if (consecutiveFetchFailures >= DownloadPollMaxFetchFailures)
+            {
+                failureMessage = "Lost contact with the server while tracking the download";
+                return DownloadPollStep.Failed;
+            }
+            failureMessage = null;
+            return DownloadPollStep.KeepWaiting;
+        }
+
+        if (entry is null)
+        {
+            if (everListed)
+            {
+                failureMessage = "The model left the server's model list before the download completed";
+                return DownloadPollStep.Failed;
+            }
+            if (elapsed >= DownloadPollNeverListedWindow)
+            {
+                failureMessage = "The download never appeared in the server's model list";
+                return DownloadPollStep.Failed;
+            }
+            failureMessage = null;
+            return DownloadPollStep.KeepWaiting;
+        }
+
+        if (!TryClassifyDownloadPoll(entry, out var success))
+        {
+            failureMessage = null;
+            return DownloadPollStep.KeepWaiting;
+        }
+        if (success)
+        {
+            failureMessage = null;
+            return DownloadPollStep.Succeeded;
+        }
+        failureMessage = entry.IsIncomplete
+            ? "The server reports the download as incomplete (partial files are kept — retry to resume)"
+            : "The server reports the download as failed";
+        return DownloadPollStep.Failed;
     }
 
     /// <summary>
