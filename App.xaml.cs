@@ -202,6 +202,7 @@ namespace LlamaApp
             var startupHandoff = await ExtractHandoffFromActivationAsync(activationArgs);
             var openModelFile = startupHandoff.Kind == Common.HandoffKind.ModelPath ? startupHandoff.ModelPath : null;
             var sharedPrompt = startupHandoff.Kind == Common.HandoffKind.Text ? startupHandoff.Text : null;
+            var sharedImage = startupHandoff.Kind == Common.HandoffKind.Image ? startupHandoff.ModelPath : null;
             var openModelId = startupHandoff.Kind == Common.HandoffKind.ModelId ? startupHandoff.ModelId : null;
             var installRepo = startupHandoff.Kind == Common.HandoffKind.Install ? startupHandoff.Repo : null;
             var installQuant = startupHandoff.Kind == Common.HandoffKind.Install ? startupHandoff.Quant : null;
@@ -387,20 +388,22 @@ namespace LlamaApp
 
             Common.Log.Info("startup complete");
 
-            // The .gguf this instance was opened for, or the text it received
-            // as a share (see startupHandoff above) — now the tray, server
-            // pipeline and overlay all exist. The pending second-instance
-            // request consumed above with the gate fills the fallback role
-            // the late TryConsume used to.
+            // The .gguf this instance was opened for, or the text or image it
+            // received as a share (see startupHandoff above) — now the tray,
+            // server pipeline and overlay all exist. The pending
+            // second-instance request consumed above with the gate fills the
+            // fallback role the late TryConsume used to.
             var startupRequest = openModelFile is not null
                 ? Common.HandoffRequest.ForModel(openModelFile)
                 : (sharedPrompt is not null
                     ? Common.HandoffRequest.ForText(sharedPrompt)
-                    : (openModelId is not null
-                        ? Common.HandoffRequest.ForModelId(openModelId)
-                        : (installRepo is not null
-                            ? Common.HandoffRequest.ForInstall(installRepo, installQuant)
-                            : pendingRequest)));
+                    : (sharedImage is not null
+                        ? Common.HandoffRequest.ForImage(sharedImage)
+                        : (openModelId is not null
+                            ? Common.HandoffRequest.ForModelId(openModelId)
+                            : (installRepo is not null
+                                ? Common.HandoffRequest.ForInstall(installRepo, installQuant)
+                                : pendingRequest))));
             // On a fresh install the onboarding window is the launch surface
             // (created and strongly owned once the tray, server pipeline and
             // overlay exist). The plain-launch dispatch below re-opens the
