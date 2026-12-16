@@ -17,10 +17,13 @@ public enum DeepLinkKind
     /// deep link). A file-specific link preserves its quant; a model-card link
     /// chooses a default/fitting quant.</summary>
     Install,
+
+    /// <summary>Show the model catalog without starting a download.</summary>
+    Discover,
 }
 
 /// <summary>
-/// A parsed deep link: exactly one of <see cref="Prompt"/> /
+/// A parsed deep link: at most one of <see cref="Prompt"/> /
 /// <see cref="ModelId"/> / <see cref="Repo"/> is set, per
 /// <see cref="DeepLinkKind"/>.
 /// </summary>
@@ -28,6 +31,8 @@ public sealed record DeepLinkRequest(
     DeepLinkKind Kind, string? Prompt, string? ModelId, string? Repo = null, string? Quant = null)
 {
     public static readonly DeepLinkRequest None = new(DeepLinkKind.None, null, null);
+
+    public static readonly DeepLinkRequest Discover = new(DeepLinkKind.Discover, null, null);
 
     public static DeepLinkRequest ForChat(string? prompt) => new(DeepLinkKind.Chat, prompt, null);
 
@@ -41,6 +46,7 @@ public sealed record DeepLinkRequest(
 /// Parses <c>llama://</c> protocol activations:
 ///
 /// <list type="bullet">
+/// <item><c>llama://discover</c> — browse models without choosing one.</item>
 /// <item><c>llama://chat</c> — open the chat overlay.</item>
 /// <item><c>llama://chat?prompt=&lt;urlencoded&gt;</c> — open the overlay with
 /// the composer prefilled.</item>
@@ -97,6 +103,12 @@ public static class DeepLink
     public static DeepLinkRequest Parse(string? uri)
     {
         if (string.IsNullOrWhiteSpace(uri)) return DeepLinkRequest.None;
+        // Discover is navigation only. Accept the optional slash added by URI handlers,
+        // but no model, query, fragment or other payload.
+        if (string.Equals(uri, "llama://discover", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(uri, "llama://discover/", StringComparison.OrdinalIgnoreCase))
+            return DeepLinkRequest.Discover;
+
         if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed)) return DeepLinkRequest.None;
         if (!string.Equals(parsed.Scheme, Scheme, StringComparison.OrdinalIgnoreCase))
             return DeepLinkRequest.None;

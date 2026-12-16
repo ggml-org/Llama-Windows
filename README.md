@@ -20,6 +20,8 @@ Grab the latest `.msixbundle` (x64 + ARM64) from [**Releases**](https://github.c
 - **Standard storage** — models live in the Hugging Face cache, shared with `llama.cpp` and other tools
 - **Spotlight-like overlay** — press `Alt+Space` from any app to chat with your loaded model
 
+Open `llama://discover` from another app to show **Browse more** in the tray flyout. No model is loaded or downloaded until you choose one.
+
 ## The overlay
 
 `Alt+Space` from any app opens a borderless window with the WebUI for whichever model is loaded. It hides instead of closing, so re-summoning is instant and your conversation is still there.

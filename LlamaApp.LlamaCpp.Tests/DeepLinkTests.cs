@@ -6,12 +6,35 @@ namespace LlamaApp.LlamaCpp.Tests;
 /// <summary>
 /// Tests for the <c>llama://</c> deep-link parser. Deep-link URIs are
 /// remote-controlled data — any app or website can ask Windows to activate
-/// the app with one — so the parser must accept exactly the two documented
-/// forms (chat, model), decode payloads safely, and reject everything else:
+/// the app with one — so the parser must accept only the documented forms,
+/// decode payloads safely, and reject everything else:
 /// foreign schemes, unknown hosts, oversized payloads, unparsable URIs.
 /// </summary>
 public sealed class DeepLinkTests
 {
+    [Theory]
+    [InlineData("llama://discover")]
+    [InlineData("LLAMA://Discover/")]
+    public void Discover_OnlyOpensTheCatalog(string uri)
+    {
+        var link = DeepLink.Parse(uri);
+        Assert.Equal(DeepLinkKind.Discover, link.Kind);
+        Assert.Null(link.Prompt);
+        Assert.Null(link.ModelId);
+        Assert.Null(link.Repo);
+        Assert.Null(link.Quant);
+    }
+
+    [Theory]
+    [InlineData("https://discover")]
+    [InlineData("llama://discover?repo=org/model")]
+    [InlineData("llama://discover/model")]
+    [InlineData("llama://discover#model")]
+    [InlineData("llama://user@discover")]
+    [InlineData("llama://discover:42")]
+    public void Discover_RejectsOtherForms(string uri) =>
+        Assert.Equal(DeepLinkKind.None, DeepLink.Parse(uri).Kind);
+
     // ---- chat links ----
 
     [Theory]

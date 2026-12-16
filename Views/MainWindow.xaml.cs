@@ -246,6 +246,7 @@ namespace LlamaApp.Views
 
             Closed += MainWindow_Closed;
             Activated += MainWindow_Activated;
+            ModelsList.Loaded += (_, _) => ScrollToCatalogIfRequested();
 
             // The single list mirrors LocalModels membership (installed rows)
             // plus the browse tail (separator + families). Property updates
@@ -832,8 +833,22 @@ namespace LlamaApp.Views
 
             _tailBuiltFrom = [.. Families];
             _tailBuiltWithSeparator = withSeparator;
+            ScrollToCatalogIfRequested();
 
             UpdateRowDividers();
+        }
+
+        // The flyout can open before either the ListView or the catalog is ready.
+        private bool _discoverRequested;
+
+        private void ScrollToCatalogIfRequested()
+        {
+            if (!_discoverRequested || !ModelsList.IsLoaded) return;
+            var first = Items.FirstOrDefault(row => row is BrowseSeparatorListItemViewModel or ModelFamilyListItemViewModel);
+            if (first is null) return;
+
+            _discoverRequested = false;
+            ModelsList.ScrollIntoView(first, ScrollIntoViewAlignment.Leading);
         }
 
         // What the browse tail was last built from — the diff gate for
@@ -1738,6 +1753,7 @@ namespace LlamaApp.Views
         /// </summary>
         private void ShowDetails(ModelItem item)
         {
+            _discoverRequested = false;
             DisposeDetails();
             var vm = new ModelItemDetailsViewModel(
                 item,
@@ -1782,6 +1798,7 @@ namespace LlamaApp.Views
         /// </summary>
         private void ShowFamilyDetails(ModelFamilyViewModel family)
         {
+            _discoverRequested = false;
             DisposeDetails(); // the two details views are mutually exclusive
             var vm = new ModelFamilyDetailsViewModel(family.Family, host: this,
                 // The three-level hardware-fit heuristic (estimator +
@@ -3772,8 +3789,10 @@ namespace LlamaApp.Views
         /// of the nearest monitor's work area — just above the taskbar, next to
         /// the tray, where Windows 11 system-tray flyouts appear.
         /// </summary>
-        public void ShowAsFlyout(Point anchor)
+        public void ShowAsFlyout(Point anchor, bool discover = false)
         {
+            if (discover) HideDetails();
+            _discoverRequested = discover;
             EnsureStartupWork();
             PositionNear(anchor);
             _lastShownMs = Environment.TickCount64;
@@ -3798,11 +3817,13 @@ namespace LlamaApp.Views
             }
 
             Activate(); // first-time activation shows the window at its set position
+            ScrollToCatalogIfRequested();
         }
 
         /// <summary>Hides the flyout without closing it.</summary>
         void HideFlyout()
         {
+            _discoverRequested = false;
             AppWindow.Hide();
             ShowWindow(_hwnd, SW_HIDE);
         }

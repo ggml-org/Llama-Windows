@@ -312,9 +312,9 @@ internal sealed class TrayIconManager : IDisposable
     /// activations that carry no position of their own (toast-notification
     /// clicks, single-instance redirects).
     /// </summary>
-    public void ShowFlyout()
+    public void ShowFlyout(bool discover = false)
     {
-        Enqueue(() => _window.ShowAsFlyout(CurrentCursorPoint()));
+        Enqueue(() => _window.ShowAsFlyout(CurrentCursorPoint(), discover));
     }
 
     private static Point CurrentCursorPoint()

@@ -96,24 +96,8 @@ namespace LlamaApp
                     // (a path, or the text) is handed off.
                     var activatedArgs = instance.GetActivatedEventArgs();
                     var handoff = await ExtractHandoffFromActivationAsync(activatedArgs);
-                    switch (handoff.Kind)
-                    {
-                        case Common.HandoffKind.ModelPath:
-                            Common.InstanceHandoff.WriteModel(handoff.ModelPath!);
-                            break;
-                        case Common.HandoffKind.Text:
-                            Common.InstanceHandoff.WriteText(handoff.Text!);
-                            break;
-                        case Common.HandoffKind.Image:
-                            Common.InstanceHandoff.WriteImage(handoff.ModelPath!);
-                            break;
-                        case Common.HandoffKind.ModelId:
-                            Common.InstanceHandoff.WriteModelId(handoff.ModelId!);
-                            break;
-                        case Common.HandoffKind.Install:
-                            Common.InstanceHandoff.WriteInstall(handoff.Repo!, quant: handoff.Quant);
-                            break;
-                    }
+                    if (handoff.Kind != Common.HandoffKind.None)
+                        Common.InstanceHandoff.Write(handoff, Common.InstanceHandoff.PendingPath);
                     Common.InstanceHandoff.Signal();
 
                     // Donate this process's foreground right to the running
@@ -180,10 +164,6 @@ namespace LlamaApp
             var activationArgs = Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().GetActivatedEventArgs();
             var startupHandoff = await ExtractHandoffFromActivationAsync(activationArgs);
             var openModelFile = startupHandoff.Kind == Common.HandoffKind.ModelPath ? startupHandoff.ModelPath : null;
-            var sharedPrompt = startupHandoff.Kind == Common.HandoffKind.Text ? startupHandoff.Text : null;
-            var openModelId = startupHandoff.Kind == Common.HandoffKind.ModelId ? startupHandoff.ModelId : null;
-            var installRepo = startupHandoff.Kind == Common.HandoffKind.Install ? startupHandoff.Repo : null;
-            var installQuant = startupHandoff.Kind == Common.HandoffKind.Install ? startupHandoff.Quant : null;
             openModelFile ??= FirstGgufOnCommandLine();
 
             // Create the llama-server manager singleton with the configured
@@ -318,20 +298,15 @@ namespace LlamaApp
 
             Common.Log.Info("startup complete");
 
-            // The .gguf this instance was opened for, or the text it received
-            // as a share (see startupHandoff above) — now the tray, server
-            // pipeline and overlay all exist. A handoff left by a second
-            // instance that signalled before the listener was up is consumed
-            // here the same way.
-            var startupRequest = openModelFile is not null
-                ? Common.HandoffRequest.ForModel(openModelFile)
-                : (sharedPrompt is not null
-                    ? Common.HandoffRequest.ForText(sharedPrompt)
-                    : (openModelId is not null
-                        ? Common.HandoffRequest.ForModelId(openModelId)
-                        : (installRepo is not null
-                            ? Common.HandoffRequest.ForInstall(installRepo, installQuant)
-                            : Common.InstanceHandoff.TryConsume())));
+            // A browse request has no payload. Keep its kind rather than
+            // treating it as a plain launch and consuming an older handoff.
+            var startupRequest = startupHandoff.Kind switch
+            {
+                Common.HandoffKind.Discover => startupHandoff,
+                _ when openModelFile is not null => Common.HandoffRequest.ForModel(openModelFile),
+                Common.HandoffKind.Text or Common.HandoffKind.ModelId or Common.HandoffKind.Install => startupHandoff,
+                _ => Common.InstanceHandoff.TryConsume(),
+            };
             DispatchHandoff(startupRequest);
 
             // Speculative-decoding draft heads (issue #97): watch the server's
@@ -461,6 +436,9 @@ namespace LlamaApp
         {
             switch (request.Kind)
             {
+                case Common.HandoffKind.Discover:
+                    _trayIcon?.ShowFlyout(discover: true);
+                    break;
                 case Common.HandoffKind.ModelPath:
                     _ = OpenModelFileAsync(request.ModelPath!);
                     break;
@@ -556,11 +534,8 @@ namespace LlamaApp
                 if (FirstGgufFromFileActivation(data) is { } gguf)
                     return Common.HandoffRequest.ForModel(gguf);
 
-                // A llama:// deep link (protocol activation): a chat prompt, or
-                // a model id to load. Parsing is strict (unknown hosts and
-                // oversized payloads yield no request — the link just re-opens
-                // the flyout), and the id is matched against the server's model
-                // list before anything loads.
+                // A llama:// deep link (protocol activation). Unknown hosts and
+                // oversized payloads yield no request — the link just re-opens the flyout.
                 if (activatedArgs.Kind == Microsoft.Windows.AppLifecycle.ExtendedActivationKind.Protocol &&
                     data is Windows.ApplicationModel.Activation.IProtocolActivatedEventArgs protocol)
                 {
@@ -568,6 +543,8 @@ namespace LlamaApp
                     var link = Common.DeepLink.Parse(protocol.Uri?.ToString());
                     switch (link.Kind)
                     {
+                        case Common.DeepLinkKind.Discover:
+                            return Common.HandoffRequest.Discover;
                         case Common.DeepLinkKind.Chat when link.Prompt is { } prompt:
                             return Common.HandoffRequest.ForText(prompt);
                         case Common.DeepLinkKind.LoadModel when link.ModelId is { } modelId:
