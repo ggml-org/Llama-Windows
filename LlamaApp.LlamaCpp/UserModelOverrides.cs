@@ -92,6 +92,19 @@ public sealed class UserModelOverrides
         }
     }
 
+    /// <summary>
+    /// Whether <paramref name="modelId"/> has an active override section of
+    /// its own: a non-empty <c>[modelId]</c> section while overrides aren't
+    /// suspended. Those settings are the user's — the app must never prune
+    /// them or delete the model around them.
+    /// </summary>
+    public bool HasActiveSection(string modelId)
+    {
+        lock (_gate)
+            return SuspendedOption is null &&
+                _sections.Any(s => s.Name == modelId && s.Pairs.Count > 0);
+    }
+
     private readonly object _gate = new();
 
     /// <summary>

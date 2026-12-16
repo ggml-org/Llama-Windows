@@ -843,6 +843,36 @@ public sealed class ModelItemDetailsViewModelTests
     }
 
     [Fact]
+    public async Task Delete_Is_Refused_When_Delete_Is_Not_Available()
+    {
+        // The router's can_remove/classification said this model is not
+        // deletable — the details view must not forward a doomed request.
+        var host = new FakeHost();
+        var item = InstalledItem();
+        item.DeleteAvailable = false;
+        var vm = MakeVm(item, host, new FakePreferences());
+
+        Assert.False(vm.CanDelete);
+        await vm.DeleteAsync();
+
+        Assert.Empty(host.Deletes);
+    }
+
+    [Fact]
+    public void Changing_DeleteAvailable_Raises_CanDelete()
+    {
+        var item = InstalledItem();
+        var vm = MakeVm(item, new FakeHost(), new FakePreferences());
+        var raised = new List<string>();
+        vm.PropertyChanged += (_, e) => raised.Add(e.PropertyName!);
+
+        item.DeleteAvailable = false;
+
+        Assert.False(vm.CanDelete);
+        Assert.Contains(nameof(vm.CanDelete), raised);
+    }
+
+    [Fact]
     public async Task Download_Forwards_For_Hub_Models_Only()
     {
         var host = new FakeHost();

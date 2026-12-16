@@ -215,6 +215,338 @@ public class ModelItemStateMachineTests
         Assert.False(item.ResumeDownloadVisible);
     }
 
+    // ----- Delete affordance ------------------------------------------------
+
+    [Fact]
+    public void SeedServerState_Copies_Source_And_CanRemove()
+    {
+        var item = new ModelItem();
+        MainWindow.SeedServerState(item, new LlamaManager.ServerModel
+        {
+            Id = "org/repo:Q4_K_M",
+            Status = "unloaded",
+            Source = "cache",
+            CanRemove = true,
+        });
+
+        Assert.Equal("cache", item.Source);
+        Assert.True(item.CanRemove);
+
+        var presetItem = new ModelItem();
+        MainWindow.SeedServerState(presetItem, new LlamaManager.ServerModel
+        {
+            Id = "org/repo:Q8_0",
+            Status = "unloaded",
+            Source = "preset",
+            CanRemove = false,
+        });
+
+        Assert.Equal("preset", presetItem.Source);
+        Assert.False(presetItem.CanRemove);
+    }
+
+    [Fact]
+    public void SeedServerState_Copies_IsLoading()
+    {
+        // The row's own flags gate the delete affordance and the delete
+        // flow's idle re-check — a model the server is still loading must not
+        // arrive on a row that looks idle.
+        var loading = new ModelItem();
+        MainWindow.SeedServerState(loading, new LlamaManager.ServerModel
+        {
+            Id = "org/repo:Q4_K_M",
+            Status = "loading",
+        });
+
+        Assert.True(loading.IsLoading);
+
+        var idle = new ModelItem();
+        MainWindow.SeedServerState(idle, new LlamaManager.ServerModel
+        {
+            Id = "org/repo:Q8_0",
+            Status = "unloaded",
+        });
+
+        Assert.False(idle.IsLoading);
+    }
+
+    [Fact]
+    public void DeleteVisible_By_Default()
+    {
+        var item = new ModelItem();
+
+        Assert.True(item.DeleteAvailable);
+        Assert.True(item.DeleteVisible);
+    }
+
+    [Fact]
+    public void DeleteVisible_Hidden_When_Delete_Is_Not_Available()
+    {
+        var item = new ModelItem { DeleteAvailable = false };
+
+        Assert.False(item.DeleteVisible);
+    }
+
+    [Fact]
+    public void DeleteVisible_Hidden_While_The_Model_Is_Loaded()
+    {
+        // Delete shares the play glyph's slot conditions: a loaded row shows
+        // the open glyph instead, so its action cell must not offer delete.
+        var item = new ModelItem { IsLoaded = true };
+
+        Assert.False(item.PlayGlyphVisible);
+        Assert.False(item.DeleteVisible);
+    }
+
+    [Fact]
+    public void DeleteAvailable_Raises_DeleteVisible_Notification()
+    {
+        var item = new ModelItem();
+        var raised = new List<string?>();
+        item.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+
+        item.DeleteAvailable = false;
+
+        Assert.Contains(nameof(ModelItem.DeleteVisible), raised);
+    }
+
+    // ----- Draft-head suppression during delete -----------------------------
+
+    [Fact]
+    public void DraftHeadDetection_Suppression_Is_Reference_Counted()
+    {
+        // A delete flow Suppresses the model id for its whole choreography,
+        // and nested flows must not release that gate early — suppression is
+        // reference-counted: two Suppress calls take two Unsuppress calls
+        // before the id is free again. Pure gate state: no settings are read
+        // or written.
+        var id = "draft-suppress-" + Guid.NewGuid().ToString("N");
+
+        DraftHeadDetection.Suppress(id);
+        DraftHeadDetection.Suppress(id);
+        Assert.True(DraftHeadDetection.IsSuppressed(id));
+
+        DraftHeadDetection.Unsuppress(id);
+        Assert.True(DraftHeadDetection.IsSuppressed(id)); // one Suppress still holds it
+
+        DraftHeadDetection.Unsuppress(id);
+        Assert.False(DraftHeadDetection.IsSuppressed(id));
+    }
+
+    [Fact]
+    public void DraftHeadDetection_MarkDeleted_Keeps_The_Id_Suppressed_After_Release()
+    {
+        // A landed delete releases the flow's hold (Unsuppress) but keeps the
+        // gate up for the router's lag: the file is gone while the poller may
+        // still re-report the model briefly. MarkDeleted records the
+        // completion — the id stays suppressed after the release, so a racing
+        // detection cannot repopulate the settings the delete just pruned.
+        // Pure gate state: no settings are read or written.
+        var id = "draft-deleted-" + Guid.NewGuid().ToString("N");
+
+        DraftHeadDetection.Suppress(id);   // the delete flow takes the hold
+        DraftHeadDetection.Unsuppress(id); // ... and releases it when done
+        Assert.False(DraftHeadDetection.IsSuppressed(id));
+
+        DraftHeadDetection.MarkDeleted(id); // the landed delete keeps the gate
+        Assert.True(DraftHeadDetection.IsSuppressed(id));
+
+        // Through the completion window ApplyCore stays a no-op: neither the
+        // temp dictionary nor the save callback moves.
+        var dict = new Dictionary<string, string>();
+        var saves = 0;
+        Assert.False(DraftHeadDetection.ApplyCore(dict, id, "mtp", () => saves++));
+        Assert.Empty(dict);
+        Assert.Equal(0, saves);
+    }
+
+    [Fact]
+    public void DraftHeadDetection_ApplyCore_Is_A_No_Op_While_Suppressed()
+    {
+        // A delete prunes the model's preset entry while it runs, so the
+        // draft-head poller must not repopulate the spec entry mid-delete.
+        // With the dictionary injected (a temp one — no real Settings here)
+        // the write is refused: neither the dict nor the save callback moves.
+        var id = "draft-apply-" + Guid.NewGuid().ToString("N");
+        var dict = new Dictionary<string, string>();
+        var saves = 0;
+
+        DraftHeadDetection.Suppress(id);
+        try
+        {
+            Assert.False(DraftHeadDetection.ApplyCore(dict, id, "mtp", () => saves++));
+            Assert.Empty(dict);
+            Assert.Equal(0, saves);
+        }
+        finally
+        {
+            DraftHeadDetection.Unsuppress(id);
+        }
+    }
+
+    [Fact]
+    public void DraftHeadDetection_ApplyCore_Records_The_SpecType_When_Free()
+    {
+        // Once no delete flow holds the id, the detection is recorded in the
+        // the injected dictionary and the save runs exactly once.
+        var id = "draft-apply-" + Guid.NewGuid().ToString("N");
+        var dict = new Dictionary<string, string>();
+        var saves = 0;
+
+        Assert.True(DraftHeadDetection.ApplyCore(dict, id, "mtp", () => saves++));
+        Assert.Equal("mtp", dict[id]);
+        Assert.Equal(1, saves);
+    }
+
+    [Fact]
+    public void DraftHeadDetection_Generation_Is_Per_Id_And_Moves_With_Suppress()
+    {
+        // A detection captures the id's generation before it starts and hands
+        // it back at apply time; a delete flow that runs in between moves the
+        // generation on (its Suppress is the first step), so the two can be
+        // told apart. The counter is per id: one flow never invalidates
+        // another model's in-flight detection. Pure gate state: no settings
+        // are read or written.
+        var id = "draft-gen-" + Guid.NewGuid().ToString("N");
+        var other = "draft-gen-other-" + Guid.NewGuid().ToString("N");
+        var captured = DraftHeadDetection.Generation(id);
+        var otherCaptured = DraftHeadDetection.Generation(other);
+        Assert.Equal(captured, DraftHeadDetection.Generation(id)); // stable while nothing happens
+
+        DraftHeadDetection.Suppress(id);
+
+        Assert.True(DraftHeadDetection.Generation(id) > captured);      // moved on
+        Assert.Equal(otherCaptured, DraftHeadDetection.Generation(other)); // per id
+
+        DraftHeadDetection.Unsuppress(id);
+    }
+
+    [Fact]
+    public void DraftHeadDetection_ApplyCore_Refuses_A_Detection_Queued_Before_The_Delete()
+    {
+        // The racing-query shape: a Hub query captured the generation before
+        // a delete ran; the delete moved the generation on and its hold is
+        // gone again (the suppression window can lapse while the query is
+        // still queued behind another one). The apply must answer for the
+        // world it was queued in — refused, the injected dictionary untouched
+        // — even though nothing suppresses the id anymore. Pure gate state:
+        // no real Settings here.
+        var id = "draft-stale-gen-" + Guid.NewGuid().ToString("N");
+        var dict = new Dictionary<string, string>();
+        var saves = 0;
+
+        var queued = DraftHeadDetection.Generation(id); // captured when the detection started
+        DraftHeadDetection.Suppress(id);               // the delete flow runs ...
+        DraftHeadDetection.Unsuppress(id);             // ... and releases its hold again
+        Assert.False(DraftHeadDetection.IsSuppressed(id)); // suppression is NOT what refuses this
+
+        Assert.False(DraftHeadDetection.ApplyCore(dict, id, "mtp", () => saves++, queued));
+        Assert.Empty(dict);
+        Assert.Equal(0, saves);
+
+        // A detection that captured the CURRENT generation still lands.
+        Assert.True(DraftHeadDetection.ApplyCore(
+            dict, id, "mtp", () => saves++, DraftHeadDetection.Generation(id)));
+        Assert.Equal("mtp", dict[id]);
+        Assert.Equal(1, saves);
+    }
+
+    [Fact]
+    public async Task DraftHeadDetection_ApplyDetectedAsync_Refuses_A_Detection_Queued_Before_The_Delete()
+    {
+        // The three-argument overload binds the apply to the generation the
+        // caller captured when its detection QUEUED (the download path passes
+        // that one through), not to the apply's own entry: a delete running
+        // in between moves the generation and must invalidate the answer
+        // even though its hold is long released again. Driven over the
+        // apply's injectable core — the one ApplyDetectedAsync delegates to
+        // — with the settings write path swapped for injected stand-ins: a
+        // temp dictionary, a counting save, a counting reload, and a LAZY
+        // settings supplier standing in for Settings.Current itself (no real
+        // Settings here). Resolving that supplier IS reaching the write
+        // path, so the stale answer must not even resolve it: the pre-check
+        // returns before Apply.
+        var id = "draft-detected-" + Guid.NewGuid().ToString("N");
+
+        var queued = DraftHeadDetection.Generation(id); // captured when the detection started
+        DraftHeadDetection.Suppress(id);               // the delete flow runs ...
+        DraftHeadDetection.Unsuppress(id);             // ... and releases its hold again
+        Assert.False(DraftHeadDetection.IsSuppressed(id)); // suppression is NOT what refuses this
+
+        var dict = new Dictionary<string, string>();
+        var resolves = 0;
+        var saves = 0;
+        var reloads = 0;
+
+        await DraftHeadDetection.ApplyDetectedCoreAsync(
+            () => { resolves++; return dict; },
+            () => saves++,
+            () => { reloads++; return Task.CompletedTask; },
+            id, Task.FromResult<string?>("mtp"), queued);
+
+        // No Settings write path is reached: the settings supplier is never
+        // resolved (the pre-check returns before Apply touches them), so
+        // nothing is recorded, persisted or reloaded.
+        Assert.Equal(0, resolves);
+        Assert.Empty(dict);
+        Assert.Equal(0, saves);
+        Assert.Equal(0, reloads);
+
+        // Control: the same call bound to the CURRENT generation does reach
+        // the write path — the zeros above are the stale refusal, not a dead
+        // harness.
+        await DraftHeadDetection.ApplyDetectedCoreAsync(
+            () => { resolves++; return dict; },
+            () => saves++,
+            () => { reloads++; return Task.CompletedTask; },
+            id, Task.FromResult<string?>("mtp"), DraftHeadDetection.Generation(id));
+
+        Assert.Equal("mtp", dict[id]);
+        Assert.Equal(1, resolves);
+        Assert.Equal(1, saves);
+        Assert.Equal(1, reloads);
+    }
+
+    [Fact]
+    public void DraftHeadDetection_MarkDeleted_Hands_The_Hold_Over_And_Moves_The_Generation()
+    {
+        // A LANDED delete: MarkDeleted releases the flow's active hold and
+        // leaves the time-bounded completed hold instead (the router may
+        // still re-report the model briefly), and the generation moves on
+        // again — detections queued before the delete can never land after
+        // it. Pure gate state: no settings are read or written.
+        var id = "draft-gen-deleted-" + Guid.NewGuid().ToString("N");
+
+        DraftHeadDetection.Suppress(id);  // the flow's live hold
+        var midFlow = DraftHeadDetection.Generation(id);
+
+        DraftHeadDetection.MarkDeleted(id); // ... handed over to the completed hold
+
+        Assert.True(DraftHeadDetection.IsSuppressed(id)); // the completed hold is up
+        Assert.True(DraftHeadDetection.Generation(id) > midFlow);
+
+        // The completed hold survives the flow's paired release: a belt-and-
+        // braces Unsuppress after the handover must not clear the gate the
+        // landed delete set.
+        DraftHeadDetection.Unsuppress(id);
+        Assert.True(DraftHeadDetection.IsSuppressed(id));
+    }
+
+    [Fact]
+    public void DraftHeadDetection_Unsuppress_Releases_The_Active_Hold()
+    {
+        // The delete flow's finally releases exactly the hold it took: when
+        // nothing landed (no MarkDeleted carries the gate on), the id is
+        // free again the moment the flow lets go.
+        var id = "draft-release-" + Guid.NewGuid().ToString("N");
+
+        DraftHeadDetection.Suppress(id);
+        Assert.True(DraftHeadDetection.IsSuppressed(id));
+
+        DraftHeadDetection.Unsuppress(id);
+        Assert.False(DraftHeadDetection.IsSuppressed(id));
+    }
+
     [Fact]
     public void Resume_Glyph_Hidden_When_Idle()
     {

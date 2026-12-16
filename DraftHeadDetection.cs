@@ -60,7 +60,147 @@ internal static class DraftHeadDetection
     private static readonly TimeSpan FailureBackoff = TimeSpan.FromMinutes(10);
     private static readonly Lock InFlightLock = new();
 
+    /// <summary>Ids a delete flow currently OWNS (mid-choreography), with the
+    /// number of flows holding each: while an id has a holder the watcher
+    /// skips it and <see cref="Apply"/> refuses to write — a detection racing
+    /// a delete would repopulate the settings entry the delete just pruned
+    /// and reload the presets it is draining. Reference-counted, so
+    /// overlapping flows release correctly (two Suppress calls take two
+    /// releases). Holds live exactly as long as their flow: only their own
+    /// release — <see cref="Unsuppress"/> on abort, <see cref="MarkDeleted"/>
+    /// on a landed delete — releases them; no snapshot, however partial, may
+    /// erase a live hold. Guarded by <see cref="SuppressLock"/> (taken
+    /// under <see cref="InFlightLock"/> by the watcher and under the settings
+    /// dictionaries' locks by <see cref="ApplyCore"/>, never the other way
+    /// round).</summary>
+    private static readonly Dictionary<string, int> Active = new(StringComparer.Ordinal);
+
+    /// <summary>Ids whose delete LANDED, and when (see
+    /// <see cref="MarkDeleted"/>): the finished flow's time-bounded successor
+    /// to its <see cref="Active"/> hold — a detection still in flight when
+    /// the DELETE landed must not repopulate the pruned settings entry. A
+    /// hold is released by expiry (the bounded leak: a delete that leaves the
+    /// server's list EMPTY can never be confirmed by a snapshot, and a
+    /// re-download must not stay suppressed forever) or by a non-empty
+    /// snapshot that OMITS the id (that delete is confirmed gone). A snapshot
+    /// that still lists it keeps the hold — the snapshot may predate the
+    /// delete, and a re-download of the same id rides out the remaining
+    /// seconds. Same guard as <see cref="Active"/>.</summary>
+    private static readonly Dictionary<string, DateTime> Completed = new(StringComparer.Ordinal);
+
+    /// <summary>How long a <see cref="MarkDeleted"/> hold survives without a
+    /// snapshot settling it (see <see cref="Completed"/>).</summary>
+    private static readonly TimeSpan CompletedHold = TimeSpan.FromSeconds(60);
+
+    private static readonly object SuppressLock = new();
+
+    /// <summary>
+    /// Per-id invalidation counters for in-flight detections: a detection
+    /// captures its id's generation before querying the Hub and applies with
+    /// it (see <see cref="Generation(string)"/>), and any bump
+    /// (<see cref="Suppress"/>, <see cref="MarkDeleted"/>) between capture and
+    /// apply makes that answer stale — it may describe a model a delete flow
+    /// has since taken — and <see cref="ApplyCore"/> refuses the write. This
+    /// closes the window no hold can: a Hub query queued BEFORE a delete can
+    /// outlive every <see cref="Active"/>/<see cref="Completed"/> hold, and a
+    /// snapshot that settles a hold says nothing about what that query saw.
+    /// Guarded by <see cref="SuppressLock"/>.</summary>
+    private static readonly Dictionary<string, long> Generations = new(StringComparer.Ordinal);
+
     private static bool _watching;
+
+    /// <summary>
+    /// Takes one hold on a model id for a delete flow (see
+    /// <see cref="Active"/>) and bumps the id's
+    /// <see cref="Generation(string)"/>, invalidating every detection already
+    /// in flight for it. The caller MUST pair it with exactly one release:
+    /// <see cref="Unsuppress"/> when the flow ends without deleting, or
+    /// <see cref="MarkDeleted"/> when the delete lands (which carries the
+    /// gate on, time-bounded).
+    /// </summary>
+    public static void Suppress(string modelId)
+    {
+        lock (SuppressLock)
+        {
+            BumpGeneration(modelId);
+            Active[modelId] = Active.TryGetValue(modelId, out var holders)
+                ? holders + 1
+                : 1;
+        }
+    }
+
+    /// <summary>Releases one <see cref="Suppress"/> hold; the id resumes only
+    /// once its last holder lets go.</summary>
+    public static void Unsuppress(string modelId)
+    {
+        lock (SuppressLock)
+        {
+            if (!Active.TryGetValue(modelId, out var holders)) return;
+            if (holders <= 1) Active.Remove(modelId);
+            else Active[modelId] = holders - 1;
+        }
+    }
+
+    /// <summary>
+    /// Records a LANDED delete and hands the flow's hold over to the
+    /// time-bounded <see cref="Completed"/> one: the active hold is released
+    /// HERE — the either/or counterpart of <see cref="Unsuppress"/> (a flow
+    /// calls exactly one of the two, so the id is never uncovered in
+    /// between) — but a detection still in flight (or one a racing poll
+    /// re-queues) must not repopulate the settings entry the delete just
+    /// pruned: the id stays suppressed until a snapshot settles it (see
+    /// <see cref="Completed"/>). Bumps the id's
+    /// <see cref="Generation(string)"/> too, so a detection that predates the
+    /// delete can never land, however the timings work out.
+    /// </summary>
+    public static void MarkDeleted(string modelId)
+    {
+        lock (SuppressLock)
+        {
+            if (Active.TryGetValue(modelId, out var holders))
+            {
+                if (holders <= 1) Active.Remove(modelId);
+                else Active[modelId] = holders - 1;
+            }
+            Completed[modelId] = DateTime.UtcNow;
+            BumpGeneration(modelId);
+        }
+    }
+
+    /// <summary>
+    /// The current invalidation generation of a model id (see
+    /// <see cref="Generations"/>). A detection captures it before its Hub
+    /// query and passes it to the apply — a generation that has moved means a
+    /// delete flow took the id (<see cref="Suppress"/>) or landed on it
+    /// (<see cref="MarkDeleted"/>) since, and the answer must not be
+    /// persisted.
+    /// </summary>
+    internal static long Generation(string modelId)
+    {
+        lock (SuppressLock)
+            return Generations.TryGetValue(modelId, out var gen) ? gen : 0;
+    }
+
+    /// <summary>Advances the id's <see cref="Generation(string)"/>. Caller
+    /// holds <see cref="SuppressLock"/>.</summary>
+    private static void BumpGeneration(string modelId)
+    {
+        var gen = Generations.TryGetValue(modelId, out var current) ? current + 1 : 1;
+        Generations[modelId] = gen;
+    }
+
+    /// <summary>Whether a delete flow owns <paramref name="modelId"/> —
+    /// live (<see cref="Active"/>) or recently landed
+    /// (<see cref="Completed"/>).</summary>
+    internal static bool IsSuppressed(string modelId)
+    {
+        lock (SuppressLock)
+        {
+            if (Active.TryGetValue(modelId, out var holders) && holders > 0) return true;
+            return Completed.TryGetValue(modelId, out var at) &&
+                DateTime.UtcNow - at < CompletedHold;
+        }
+    }
 
     /// <summary>
     /// Subscribes to the server's models poller: every published snapshot
@@ -84,13 +224,36 @@ internal static class DraftHeadDetection
     {
         try
         {
-            var unknown = new List<(string Id, bool IsLoaded)>();
+            var unknown = new List<(string Id, bool IsLoaded, long Gen)>();
             lock (InFlightLock)
             {
+                lock (SuppressLock)
+                {
+                    // Release the FINISHED flows' holds (never the live
+                    // ones). Expired holds are dead weight. A NON-empty
+                    // snapshot settles the rest only for ids it OMITS — those
+                    // are confirmed gone. An id it still lists keeps its hold:
+                    // the snapshot may predate the delete (a poll begun before
+                    // the DELETE, delivered after) or the same id may be a
+                    // fresh re-download — either way the hold rides out to its
+                    // expiry. An empty snapshot — the transient view while the
+                    // server restarts — keeps them too.
+                    var now = DateTime.UtcNow;
+                    foreach (var id in Completed.Where(kv => now - kv.Value >= CompletedHold)
+                                 .Select(kv => kv.Key).ToList())
+                        Completed.Remove(id);
+                    if (snapshot.Count > 0)
+                    {
+                        foreach (var id in Completed.Keys
+                                     .Where(key => !snapshot.Any(m => m.Id == key)).ToList())
+                            Completed.Remove(id);
+                    }
+                }
                 foreach (var model in snapshot)
                 {
+                    if (IsSuppressed(model.Id)) continue;        // a delete flow owns it — nothing may repopulate its settings
                     if (!model.Id.Contains('/')) continue;       // a models-dir import: sidecars wire themselves
-                    if (model.IsDownloading) continue;            // owned by the download path — it persists the entry only on success (a canceled download must leave no ghost INI section)
+                    if (model.IsDownloading || model.IsIncomplete) continue;  // owned by the download path (an incomplete entry is just its retained partial) — it persists the entry only on success (a canceled download must leave no ghost INI section)
                     // Checked under the dictionary's own lock: the shared
                     // settings dictionary is mutated from the UI import/delete
                     // paths as well as Apply, and a read racing a write is
@@ -103,12 +266,17 @@ internal static class DraftHeadDetection
                     if (FailedAt.TryGetValue(model.Id, out var failedAt) &&
                         DateTimeOffset.UtcNow - failedAt < FailureBackoff) continue;
                     InFlight.Add(model.Id);
-                    unknown.Add((model.Id, model.IsLoaded));
+                    // The generation is captured at ENQUEUE time: a detection
+                    // queued behind another's must not outlive the delete that
+                    // invalidated it while it waited its turn — capturing when
+                    // the query starts would read the post-delete generation
+                    // and let a stale answer through (see Generations).
+                    unknown.Add((model.Id, model.IsLoaded, Generation(model.Id)));
                 }
             }
             if (unknown.Count == 0) return;
 
-            foreach (var (id, _) in unknown)
+            foreach (var (id, _, gen) in unknown)
             {
                 try
                 {
@@ -125,7 +293,7 @@ internal static class DraftHeadDetection
                     // predates the model's download completing: the model IS
                     // in the server's list by now (the poller said so), so
                     // the INI entry can't be a ghost.
-                    if (specType is not null && Apply(id, specType))
+                    if (specType is not null && Apply(id, specType, gen))
                         await Llama.LlamaManager.Shared.ReloadModelPresetsAsync();
 
                     // A model that is loaded — or still LOADING, its child
@@ -238,15 +406,51 @@ internal static class DraftHeadDetection
     /// Persists a completed detection and reloads the server's model presets,
     /// so the model's next load drafts with the head. Awaiting the
     /// <paramref name="detection"/> task is safe even if it is still in
-    /// flight — the Hub query bounds itself. Fire-and-forget safe.
+    /// flight — the Hub query bounds itself. The apply is generation-bound:
+    /// a delete that lands while the query runs invalidates the answer (see
+    /// <see cref="Generation(string)"/>). Fire-and-forget safe.
     /// </summary>
-    public static async Task ApplyDetectedAsync(string modelId, Task<string?> detection)
+    public static Task ApplyDetectedAsync(string modelId, Task<string?> detection)
+    {
+        var gen = Generation(modelId); // captured at entry, before the await
+        return ApplyDetectedAsync(modelId, detection, gen);
+    }
+
+    /// <summary>
+    /// The two-argument <c>ApplyDetectedAsync</c> with the generation
+    /// captured before the detection began — so a caller that starts the
+    /// query itself (<see cref="DetectAndApplyAsync"/>) binds the apply to
+    /// the moment BEFORE the query, not to the apply's own entry. A moved
+    /// generation is decided BEFORE anything reads the settings, so a stale
+    /// answer is discarded without touching them at all.
+    /// </summary>
+    internal static Task ApplyDetectedAsync(
+        string modelId, Task<string?> detection, long expectedGeneration)
+        => ApplyDetectedCoreAsync(
+            () => Settings.Current.ModelSpeculativeTypes,
+            () => Settings.Current.Save(),
+            () => Llama.LlamaManager.Shared.ReloadModelPresetsAsync(),
+            modelId, detection, expectedGeneration);
+
+    /// <summary>
+    /// <see cref="ApplyDetectedAsync(string, Task{string?}, long)"/> over
+    /// injectable settings, saver and preset reload — internal so tests can
+    /// drive the whole apply without writing the per-user settings (the same
+    /// seam as <see cref="ApplyCore"/>). The suppliers are LAZY and resolved
+    /// only after the null/stale pre-checks, so a stale answer never touches
+    /// the settings at all. Fire-and-forget safe.
+    /// </summary>
+    internal static async Task ApplyDetectedCoreAsync(
+        Func<Dictionary<string, string>> settings, Action save, Func<Task> reload,
+        string modelId, Task<string?> detection, long expectedGeneration)
     {
         try
         {
             var specType = await detection;
-            if (specType is not null && Apply(modelId, specType))
-                await Llama.LlamaManager.Shared.ReloadModelPresetsAsync();
+            if (specType is null) return;
+            if (expectedGeneration >= 0 && Generation(modelId) != expectedGeneration) return;
+            if (ApplyCore(settings(), modelId, specType, save, expectedGeneration))
+                await reload();
         }
         catch (Exception ex)
         {
@@ -261,26 +465,60 @@ internal static class DraftHeadDetection
     /// Re-detects even when a cached answer exists — a re-download may have
     /// brought new sidecars. Fire-and-forget safe.
     /// </summary>
-    public static Task DetectAndApplyAsync(string modelId) =>
-        ApplyDetectedAsync(modelId, DetectAsync(modelId));
+    public static Task DetectAndApplyAsync(string modelId)
+    {
+        var gen = Generation(modelId); // captured BEFORE the query starts
+        return ApplyDetectedAsync(modelId, DetectAsync(modelId), gen);
+    }
 
     /// <summary>
     /// Records the spec type, persisting the settings when it changed.
     /// Returns true when the value is new (the caller reloads the presets).
+    /// </summary>
+    internal static bool Apply(string modelId, string specType)
+        => Apply(modelId, specType, expectedGeneration: -1);
+
+    /// <summary>
+    /// <see cref="Apply(string, string)"/> bound to the
+    /// <see cref="Generation(string)"/> the detection captured before its Hub
+    /// query: a generation that has moved (a delete flow took the id or
+    /// landed on it since) makes the answer stale — it is discarded unpersisted.
+    /// </summary>
+    internal static bool Apply(string modelId, string specType, long expectedGeneration)
+        => ApplyCore(Settings.Current.ModelSpeculativeTypes, modelId, specType,
+            () => Settings.Current.Save(), expectedGeneration);
+
+    /// <summary>
+    /// <see cref="Apply(string, string)"/> over an injectable settings
+    /// dictionary and saver — internal so tests can drive it without writing
+    /// the per-user settings. The suppression check runs INSIDE the
+    /// dictionary's lock: a delete's prune takes the same lock, so a check
+    /// outside it could pass and then write the very entry the prune removed.
+    /// An id a delete suppresses (see <see cref="Active"/> /
+    /// <see cref="Completed"/>) is left untouched — as is an answer whose
+    /// <paramref name="expectedGeneration"/> has moved (a delete intervened
+    /// since the detection began; see <see cref="Generation(string)"/>, a
+    /// negative generation disables that check). There is deliberately NO
+    /// "still listed" gate: a first download is detected before the server
+    /// lists it, and a snapshot is never proof a model is gone (or present).
     /// The settings dictionary is the same reference the server-launch path
     /// renders the INI from, so mutations take the dictionary's lock —
     /// LlamaManager's renderer snapshots under the same lock.
     /// </summary>
-    private static bool Apply(string modelId, string specType)
+    internal static bool ApplyCore(
+        Dictionary<string, string> dict, string modelId, string specType, Action save,
+        long expectedGeneration = -1)
     {
-        var dict = Settings.Current.ModelSpeculativeTypes;
         lock (dict)
         {
+            if (IsSuppressed(modelId)) return false;
+            if (expectedGeneration >= 0 && Generation(modelId) != expectedGeneration)
+                return false;
             if (dict.TryGetValue(modelId, out var existing) && existing == specType)
                 return false;
             dict[modelId] = specType;
         }
-        Settings.Current.Save();
+        save();
         return true;
     }
 

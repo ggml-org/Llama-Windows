@@ -364,13 +364,14 @@
                                       Opacity="0.5" />
                         </Button>
 
-                        <!-- Delete button: remove the model from the server's
-                             cache (DELETE /models/{name}). Sits to the left of
-                             the play glyph; shown only while the model is
-                             unloaded (PlayGlyphVisible) so a loaded/loading
+                        <!-- Delete button: remove the model (DELETE /models, or
+                             a local file delete for models the router won't
+                             remove). Sits to the left of the play glyph; shown
+                             only while the model is unloaded (PlayGlyphVisible)
+                             AND deletable (DeleteAvailable) so a loaded/loading
                              row isn't accidentally deleted mid-use. Opens a
                              confirmation flyout — deleting re-downloads GBs. -->
-                        <Button Visibility="{x:Bind Model.PlayGlyphVisible, Mode=OneWay}"
+                        <Button Visibility="{x:Bind Model.DeleteVisible, Mode=OneWay}"
                                 Click="LocalModelDelete_Click"
                                 Tag="{x:Bind Model}"
                                 Padding="6"
