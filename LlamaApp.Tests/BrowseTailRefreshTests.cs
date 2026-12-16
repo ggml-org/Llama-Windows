@@ -14,6 +14,18 @@ namespace LlamaApp.Tests;
 public class BrowseTailRefreshTests
 {
     [Fact]
+    public void Discover_Stays_On_The_Catalog_When_Installed_Rows_Arrive_Late()
+    {
+        Assert.True(BrowseTailRefresh.AwaitingSeparator(false, 0, false));
+        Assert.True(BrowseTailRefresh.AwaitingSeparator(true, 20, false));
+        Assert.False(BrowseTailRefresh.AwaitingSeparator(true, 20, true));
+    }
+
+    [Fact]
+    public void Discover_Does_Not_Follow_Future_Installs_In_An_Empty_Library()
+        => Assert.False(BrowseTailRefresh.AwaitingSeparator(true, 0, false));
+
+    [Fact]
     public void Never_Built_Needs_A_Rebuild()
         => Assert.True(BrowseTailRefresh.NeedsRebuild<object>(
             null, [], builtWithSeparator: false, withSeparator: false));

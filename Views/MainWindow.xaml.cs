@@ -247,6 +247,9 @@ namespace LlamaApp.Views
             Closed += MainWindow_Closed;
             Activated += MainWindow_Activated;
             ModelsList.Loaded += (_, _) => ScrollToCatalogIfRequested();
+            ModelsList.AddHandler(UIElement.PointerWheelChangedEvent,
+                new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => _discoverRequested = false), true);
+            ModelsList.PreviewKeyDown += (_, _) => _discoverRequested = false;
 
             // The single list mirrors LocalModels membership (installed rows)
             // plus the browse tail (separator + families). Property updates
@@ -497,6 +500,9 @@ namespace LlamaApp.Views
             }
 
             _initialModelLoadCompleted = true;
+            // No separator will be inserted for an empty library.
+            if (LocalModels.Count == 0 && _tailBuiltFrom?.Count > 0 && ModelsList.IsLoaded)
+                _discoverRequested = false;
             UpdateEmptyState();
         }
 
@@ -847,7 +853,10 @@ namespace LlamaApp.Views
             var first = Items.FirstOrDefault(row => row is BrowseSeparatorListItemViewModel or ModelFamilyListItemViewModel);
             if (first is null) return;
 
-            _discoverRequested = false;
+            // The catalog can arrive first. Keep the request through the first
+            // installed prefix, which replaces these family rows with a new tail.
+            _discoverRequested = BrowseTailRefresh.AwaitingSeparator(
+                _initialModelLoadCompleted, LocalModels.Count, first is BrowseSeparatorListItemViewModel);
             ModelsList.ScrollIntoView(first, ScrollIntoViewAlignment.Leading);
         }
 
@@ -3257,6 +3266,7 @@ namespace LlamaApp.Views
         private async void HubSearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
         {
             if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
+            _discoverRequested = false;
             var query = sender.Text?.Trim() ?? "";
             if (query.Length == 0)
             {

@@ -12,6 +12,11 @@ namespace LlamaApp.Views
     /// </summary>
     public static class BrowseTailRefresh
     {
+        // The local collection can be populated one dispatcher turn before
+        // its installed rows and separator appear in the rendered list.
+        public static bool AwaitingSeparator(bool initialLoadCompleted, int installedCount, bool hasSeparator)
+            => !hasSeparator && (!initialLoadCompleted || installedCount > 0);
+
         /// <summary>
         /// Whether the tail must be rebuilt, given what it was last built from
         /// (<paramref name="builtFrom"/>/<paramref name="builtWithSeparator"/>;
