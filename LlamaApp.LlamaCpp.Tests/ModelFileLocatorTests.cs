@@ -88,6 +88,35 @@ public sealed class ModelFileLocatorTests : IDisposable
     }
 
     [Fact]
+    public void QuantMustBeAWholeTokenInTheFilename()
+    {
+        // Q4_0 is a different build than Q4_0_4_4: requesting the plain quant
+        // must not match the 4_4 file at all.
+        HubFile("org/model-GGUF", "sha", "model-Q4_0_4_4.gguf");
+
+        Assert.Null(Find("org/model-GGUF:Q4_0"));
+    }
+
+    [Fact]
+    public void QuantNeverMatchesASubstringOfALongerOrPrefixedToken()
+    {
+        HubFile("org/model-GGUF", "sha", "model-Q4_K_M_XXL.gguf");
+        HubFile("org/model-GGUF", "sha", "model-XQ4_K_M.gguf");
+
+        Assert.Null(Find("org/model-GGUF:Q4_K_M"));
+    }
+
+    [Fact]
+    public void UnderscoresInsideTheQuantArePartOfTheToken()
+    {
+        var xxl = HubFile("org/model-GGUF", "sha", "model-Q4_K_M_XXL.gguf");
+        var prefixed = HubFile("org/model-GGUF", "sha", "model-XQ4_K_M.gguf");
+
+        Assert.Equal(xxl, Find("org/model-GGUF:Q4_K_M_XXL")!.PrimaryFilePath);
+        Assert.Equal(prefixed, Find("org/model-GGUF:XQ4_K_M")!.PrimaryFilePath);
+    }
+
+    [Fact]
     public void MmprojVisionProjectorNeverMatches()
     {
         HubFile("org/vision-GGUF", "sha", "vision-BF16-mmproj.gguf");

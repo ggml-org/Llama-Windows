@@ -30,6 +30,10 @@ public sealed class ServeArgumentPolicyTests
     [InlineData("--api-key-file")]
     [InlineData("--models-preset")]
     [InlineData("--models-dir")]
+    [InlineData("--agent")]
+    [InlineData("--no-agent")]
+    [InlineData("-ag")]
+    [InlineData("-no-ag")]
     [InlineData("--ssl")]
     [InlineData("--ssl-key-file")]
     [InlineData("--ssl-cert-file")]
@@ -72,6 +76,7 @@ public sealed class ServeArgumentPolicyTests
     [InlineData("my--host")]
     [InlineData("--api-keys")]
     [InlineData("--hostfile")]
+    [InlineData("--agentic")]
     public void LookalikeTokens_AreNotRejected(string token)
     {
         Assert.Null(ServeArgumentPolicy.Validate(Tokens(token, "value")));

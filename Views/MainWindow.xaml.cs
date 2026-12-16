@@ -125,8 +125,10 @@ namespace LlamaApp.Views
         private Task<List<ModelFamily>> _familiesTask = Task.FromResult(new List<ModelFamily>());
 
         // <summary>
-        // The catalog reshaped into a bare-repo-id → <see cref="Repository"/>
-        // lookup, collapsing the per-quant duplicates. Built EXACTLY ONCE, as a
+        // The catalog reshaped into a bare-repo-id → the repo's per-quant
+        // <see cref="Repository"/> builds lookup (a repo appears once per quant
+        // in the flattened catalog; each row enriches with the build matching
+        // its own quant — see <see cref="SelectCatalogBuild"/>). Built EXACTLY ONCE, as a
         // continuation over <see cref="_familiesTask"/> — the awaiters (initial
         // populate, the per-second poller reconcile, the download-row builders)
         // all share the same projected task, so the GroupBy/ToDictionary runs
@@ -135,8 +137,8 @@ namespace LlamaApp.Views
         // catalog on every call, allocating a fresh dictionary each second.
         // Completed-empty until the first flyout show, like _familiesTask.
         // </summary>
-        private Task<Dictionary<string, Repository>> _catalogByRepoTask =
-            Task.FromResult(new Dictionary<string, Repository>(StringComparer.OrdinalIgnoreCase));
+        private Task<Dictionary<string, IReadOnlyList<Repository>>> _catalogByRepoTask =
+            Task.FromResult(new Dictionary<string, IReadOnlyList<Repository>>(StringComparer.OrdinalIgnoreCase));
 
         // Re-entry guard for LoadLocalModelsAsync: 0 idle, 1 running.
         // StateChanged can re-trigger a load while an earlier invocation is
@@ -345,7 +347,8 @@ namespace LlamaApp.Views
             _catalogByRepoTask = _familiesTask.ContinueWith(
                 t => Catalog.Flatten(t.Result)
                     .GroupBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase),
+                    .ToDictionary(g => g.Key, g => (IReadOnlyList<Repository>)g.ToList(),
+                        StringComparer.OrdinalIgnoreCase),
                 TaskContinuationOptions.NotOnFaulted | TaskContinuationOptions.RunContinuationsAsynchronously);
         }
 
@@ -470,6 +473,8 @@ namespace LlamaApp.Views
                     existing.ApplyInputModalities(sm.InputModalities);
                     existing.IsLoaded = sm.IsLoaded;
                     existing.IsDownloading = sm.IsDownloading;
+                    RefreshRowFilePath(existing, sm);
+                    SyncServerDeleteState(existing, sm);
                     item = existing;
                 }
                 else
@@ -500,16 +505,16 @@ namespace LlamaApp.Views
         }
 
         /// <summary>
-        /// Returns the cached catalog reshaped into a bare-repo-id →
-        /// <see cref="Repository"/> lookup, collapsing the per-quant duplicates
-        /// (a repo can appear several times in the flattened catalog). The
+        /// Returns the cached catalog reshaped into a bare-repo-id → the repo's
+        /// per-quant <see cref="Repository"/> builds lookup (a repo can appear
+        /// several times in the flattened catalog, once per quant). The
         /// projection is materialized once by a continuation over
         /// <see cref="_familiesTask"/> in <see cref="LoadModels"/>; callers just
         /// await the shared <see cref="_catalogByRepoTask"/> so a high-frequency
         /// caller (the 1s <c>/models</c> poller via <see cref="ReconcileAsync"/>)
         /// doesn’t re-GroupBy the catalog on every tick.
         /// </summary>
-        private Task<Dictionary<string, Repository>> GetCatalogByRepoAsync() => _catalogByRepoTask;
+        private Task<Dictionary<string, IReadOnlyList<Repository>>> GetCatalogByRepoAsync() => _catalogByRepoTask;
 
         /// <summary>
         /// Builds an enriched <see cref="ModelItem"/> for a server-reported
@@ -517,11 +522,16 @@ namespace LlamaApp.Views
         /// and load state from the server snapshot). Seeds <see cref="ModelItem.IsLoaded"/>
         /// so an already-loaded model lands straight on the OpenInNewWindow glyph.
         /// </summary>
-        private static ModelItem BuildLocalItem(
-            LlamaManager.ServerModel sm, Dictionary<string, Repository> byRepo)
+        private ModelItem BuildLocalItem(
+            LlamaManager.ServerModel sm, Dictionary<string, IReadOnlyList<Repository>> byRepo)
         {
             var (repo, quant) = SplitServerId(sm.Id);
-            byRepo.TryGetValue(repo, out var matched);
+            byRepo.TryGetValue(repo, out var builds);
+            // Enrich with the build of the repo that carries the server id's
+            // quant — a repo with several quants must not all show the FIRST
+            // build's size/params. Bare-repo ids (mid-download) and quants the
+            // catalog doesn't list fall back to the first build.
+            var matched = builds is null ? null : SelectCatalogBuild(builds, quant);
             // A local model with no catalog entry still gets its family's logo
             // when its NAME says the family (gemma-…, Qwen…, GLM-…): a known
             // model loaded from a folder enrollment or an import, or a Hub
@@ -530,7 +540,7 @@ namespace LlamaApp.Views
             var brand = matched?.Brand ?? ModelItem.LocalBrandFromName(repo);
             var item = new ModelItem
             {
-                Name = DeriveDisplayName(repo, quant, byRepo),
+                Name = DeriveDisplayName(repo, quant, matched),
                 RepoName = repo,
                 Quant = quant,
                 Description = matched?.Description ?? "",
@@ -546,6 +556,11 @@ namespace LlamaApp.Views
             };
             item.ApplyInputModalities(sm.InputModalities);
             SeedServerState(item, sm);
+            item.DeleteEligibilityVersion = LlamaManager.Shared.DeleteEligibilityVersion;
+            item.DeleteBlockedByBusyServer = LlamaManager.Shared.IsServerBusyForDelete(sm.Id);
+            item.DeleteAppManaged = LlamaManager.Shared.IsAppManagedServerRunning();
+            item.DeleteClassifiedPath = item.FilePath;
+            item.DeleteAvailable = LlamaManager.Shared.GetModelDeleteKind(sm) != LlamaManager.ModelDeleteKind.NotDeletable;
             return item;
         }
 
@@ -558,9 +573,68 @@ namespace LlamaApp.Views
         internal static void SeedServerState(ModelItem item, LlamaManager.ServerModel sm)
         {
             item.IsLoaded = sm.IsLoaded;
+            item.IsLoading = sm.IsLoading;
             item.IsDownloading = sm.IsDownloading;
             item.DownloadPaused = sm.IsIncomplete;
             item.PendingFirstDownload = sm.IsIncomplete;
+            item.CanRemove = sm.CanRemove;
+            item.Source = sm.Source;
+        }
+
+        /// <summary>
+        /// Keeps a row's on-disk path current with the server's report: a
+        /// non-null server path that differs from the row's (case-insensitive)
+        /// replaces it — the file moved, and the row's delete/reveal must
+        /// follow the file, not the memory of it — while a row the server
+        /// reports no path for keeps the local resolution (the
+        /// null-fill: the enrolled-folder scan map / cache layouts may fill
+        /// in after the row was built).
+        /// </summary>
+        private static void RefreshRowFilePath(ModelItem item, LlamaManager.ServerModel sm)
+        {
+            if (sm.Path is not null &&
+                !string.Equals(item.FilePath, sm.Path, StringComparison.OrdinalIgnoreCase))
+                item.FilePath = sm.Path;
+            else if (item.FilePath is null)
+                item.FilePath = sm.Path ?? LlamaManager.Shared.FindModelFilePath(sm.Id);
+        }
+
+        /// <summary>
+        /// Keeps a row's delete affordance in sync with the server's
+        /// source/can_remove truth: the router's preset merge can rewrite a
+        /// cached model's source under a live row, changing how (or whether)
+        /// it can be deleted. Local facts (folder enrollment, user override
+        /// sections) move without any server flag — they bump
+        /// <see cref="LlamaManager.DeleteEligibilityVersion"/>, which the row
+        /// caches — and so does the server's busyness (a loaded, loading or
+        /// downloading sibling model withholds the preset-masked delete; see
+        /// <see cref="LlamaManager.IsServerBusyForDelete"/>). The server's
+        /// ownership moves the classification as well (adopted vs
+        /// app-managed; the row caches it in
+        /// <see cref="ModelItem.DeleteAppManaged"/>). The file the
+        /// classification resolves to moves too (a fresh server report, a
+        /// late local resolution) — the classification follows the file, so a
+        /// path-only change re-classifies as well. Recomputed only when one
+        /// of those actually moved.
+        /// </summary>
+        internal static void SyncServerDeleteState(ModelItem item, LlamaManager.ServerModel sm)
+        {
+            var busy = LlamaManager.Shared.IsServerBusyForDelete(sm.Id);
+            var appManaged = LlamaManager.Shared.IsAppManagedServerRunning();
+            if (item.CanRemove == sm.CanRemove &&
+                string.Equals(item.Source, sm.Source, StringComparison.Ordinal) &&
+                item.DeleteEligibilityVersion == LlamaManager.Shared.DeleteEligibilityVersion &&
+                item.DeleteBlockedByBusyServer == busy &&
+                item.DeleteAppManaged == appManaged &&
+                string.Equals(item.DeleteClassifiedPath, item.FilePath, StringComparison.OrdinalIgnoreCase))
+                return;
+            item.CanRemove = sm.CanRemove;
+            item.Source = sm.Source;
+            item.DeleteEligibilityVersion = LlamaManager.Shared.DeleteEligibilityVersion;
+            item.DeleteBlockedByBusyServer = busy;
+            item.DeleteAppManaged = appManaged;
+            item.DeleteClassifiedPath = item.FilePath;
+            item.DeleteAvailable = LlamaManager.Shared.GetModelDeleteKind(sm) != LlamaManager.ModelDeleteKind.NotDeletable;
         }
 
         /// <summary>
@@ -574,14 +648,52 @@ namespace LlamaApp.Views
         }
 
         /// <summary>
+        /// Picks the build of a repo carrying <paramref name="quant"/>
+        /// (case-insensitive) out of the repo's catalog builds. A bare-repo id
+        /// (mid-download — the quant is resolved only once the download
+        /// completes) or a quant the catalog doesn't list falls back to the
+        /// first build, so the row still shows catalog metadata while its quant
+        /// settles. Null only for an empty build list.
+        /// </summary>
+        internal static Repository? SelectCatalogBuild(IReadOnlyList<Repository> builds, string? quant)
+        {
+            if (!string.IsNullOrEmpty(quant))
+            {
+                foreach (var build in builds)
+                {
+                    if (string.Equals(build.Quant, quant, StringComparison.OrdinalIgnoreCase))
+                        return build;
+                }
+            }
+            return builds.Count > 0 ? builds[0] : null;
+        }
+
+        /// <summary>
+        /// True when the row carrying <paramref name="rowQuant"/> may be adopted
+        /// for <paramref name="serverId"/> (matched and re-keyed under it): the
+        /// quants agree, the server id is bare (older servers id a mid-download
+        /// model by its bare repo), the row carries no quant of its own, or the
+        /// row is mid-download (its quant is still being resolved — the catalog
+        /// quant a row was tapped with can differ from the quant the server
+        /// reports once the download completes). Two ids that both carry a quant
+        /// and disagree name different builds: downloading Q8_0 must never steal
+        /// the Q4_0 row (and vice-versa).
+        /// </summary>
+        internal static bool CanAdoptServerId(string serverId, string? rowQuant, bool rowIsDownloading)
+        {
+            var (_, quant) = SplitServerId(serverId);
+            if (quant.Length == 0 || string.IsNullOrEmpty(rowQuant)) return true;
+            return string.Equals(quant, rowQuant, StringComparison.OrdinalIgnoreCase) || rowIsDownloading;
+        }
+
+        /// <summary>
         /// Builds a display name for a server-reported model: the catalog's
         /// <c>DisplayName</c> with the quant in parens when known, else the last
         /// path segment of the repo id (with quant in parens).
         /// </summary>
         private static string DeriveDisplayName(
-            string repo, string quant, Dictionary<string, Repository> byRepo)
+            string repo, string quant, Repository? matched)
         {
-            byRepo.TryGetValue(repo, out var matched);
             var baseName = !string.IsNullOrEmpty(matched?.DisplayName)
                 ? matched.DisplayName
                 : repo.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? repo;
@@ -1175,6 +1287,10 @@ namespace LlamaApp.Views
                 // for a model that never landed would list a ghost model the
                 // router can't load (an INI section with no files behind it).
                 var modelId = ((Common.IModel)item).ServerModelId;
+                // The generation is captured when the query STARTS: a delete
+                // that lands while the download streams must invalidate this
+                // answer (see DraftHeadDetection.Generation).
+                var draftGen = DraftHeadDetection.Generation(modelId);
                 var draftHeads = DraftHeadDetection.DetectAsync(modelId);
 
                 var ok = await mgr.DownloadModelAsync(item, progress, cts.Token);
@@ -1203,7 +1319,7 @@ namespace LlamaApp.Views
                         // ships one.
                         item.LoadFailed = false;
                         item.IsLoading = true;
-                        _ = LoadAndWatchWithDraftHeadsAsync(item, modelId, draftHeads);
+                        _ = LoadAndWatchWithDraftHeadsAsync(item, modelId, draftHeads, draftGen);
                     }
                     else
                     {
@@ -1230,11 +1346,16 @@ namespace LlamaApp.Views
                 else
                     queue.TryEnqueue(Complete);
             }
-            catch (Exception ex) when (ex is OperationCanceledException || cts.IsCancellationRequested)
+            catch (Exception) when (cts.IsCancellationRequested)
             {
-                // User canceled from the row's cancel button, or paused by
-                // clicking the ring. The filter also covers a transport
-                // exception racing cancellation; neither case is a failure.
+                // Genuine user cancellation only (the row's cancel button, a
+                // pause click, or a transport exception racing one) — none of
+                // them is a failure. Internal deadlines are NOT cancellation:
+                // DownloadModelAsync reports them as explicit failures and
+                // returns false (Complete()'s failure path keeps the pending
+                // first-download row and marks it not-downloading), and an OCE
+                // that still escaped with the token live falls through to the
+                // failure path below instead of deleting the row here.
                 // The server has already been asked to abort (see
                 // DownloadModelAsync). A cancel of a first-time
                 // download removes the row from the installed list (no file
@@ -1627,12 +1748,12 @@ namespace LlamaApp.Views
 
         /// <summary>
         /// The Delete button inside the trash glyph's confirmation flyout:
-        /// deletes the model from the running llama server's cache — sends
-        /// <c>DELETE /models?model={name}</c>; on success the row is removed from
-        /// <see cref="LocalModels"/> immediately (the poller's next tick would
-        /// drop it too, but removing now avoids a stale row lingering for up to
-        /// one poll interval). No-op if the row is loaded or loading — a
-        /// resident model must be unloaded first.
+        /// deletes the model through the flow its classification calls for
+        /// (see <see cref="DeleteModelFromServerAsync"/>); on success the row
+        /// is removed from <see cref="LocalModels"/> immediately (the poller's
+        /// next tick would drop it too, but removing now avoids a stale row
+        /// lingering for up to one poll interval). No-op if the row is loaded
+        /// or loading — a resident model must be unloaded first.
         /// </summary>
         private async void LocalModelDeleteConfirm_Click(object sender, RoutedEventArgs e)
         {
@@ -1652,61 +1773,501 @@ namespace LlamaApp.Views
 
         /// <summary>
         /// The confirmed delete, shared by the row's flyout and the details
-        /// view: asks the server to remove the model and, on success, drops
-        /// the row immediately (the poller's next tick would drop it too, but
-        /// removing now avoids a stale row lingering for up to one poll
-        /// interval). Returns whether the model was deleted.
+        /// view: removes the model and drops the row immediately (the
+        /// poller's next tick would drop it too, but removing now avoids a
+        /// stale row lingering for up to one poll interval). A download in
+        /// any state (in flight, paused, a restored first download) goes
+        /// through the router's <c>DELETE /models</c> alone — it drops the
+        /// server-side record and the partial files whatever the
+        /// classification says. How a settled model goes depends on its
+        /// classification (see
+        /// <see cref="LlamaManager.GetModelDeleteKind"/>): the router's
+        /// <c>DELETE /models</c> for cache models it owns — after pruning the
+        /// model's preset sections and restarting the app-managed server for
+        /// preset-masked ones (a preset reload alone keeps the stale source
+        /// label) — a direct file delete for app-managed imports, and nothing
+        /// at all for models that aren't ours. The model's settings entries
+        /// are pruned with every landed delete, so no preset section outlives
+        /// the model. A row whose settled file is POSITIVELY gone (its own
+        /// directory still exists while the file does not) is a ghost kept
+        /// alive only by its settings entries' preset section and is cleaned
+        /// up outright once no delete path applies — never for an explicit
+        /// managed report, whose own report is the verdict. Returns whether
+        /// the model was deleted.
         /// </summary>
         private async Task<bool> DeleteModelFromServerAsync(ModelItem item)
         {
-            Log.Info("delete confirmed: removing " + ((IModel)item).ServerModelId);
-            if (await LlamaManager.Shared.DeleteModelAsync(item))
-            {
-                _localByServerId.Remove(((IModel)item).ServerModelId);
-                LocalModels.Remove(item);
-                UpdateEmptyState();
-
-                // The model's settings entries must not outlive it: they render
-                // into the --models-preset INI the router now ALWAYS launches
-                // with, and a section for a deleted model would re-list it as a
-                // loadable ghost. (Lingered as a latent issue for context
-                // lengths while the flag was conditional — pruned here now.)
-                if (PruneModelSettings(((IModel)item).ServerModelId))
-                {
-                    Settings.Current.Save();
-                    _ = LlamaManager.Shared.ReloadModelPresetsAsync();
-                }
-                return true;
-            }
-
-            // The server said no. If the file is already gone (deleted in
-            // Explorer, a folder un-enrolled while the app was off) there is
-            // nothing for the server to delete — the row is a ghost kept
-            // alive by its settings entries' preset section. Clean it up and
-            // reload the presets so the router drops it. A model that still
-            // exists (a transient refusal) simply reappears from the next
-            // snapshot.
             var serverModelId = ((IModel)item).ServerModelId;
-            if (item.DownloadCancellation is null && !item.IsDownloading &&
-                LlamaManager.Shared.FindModelFilePath(serverModelId) is null)
+            Log.Info("delete confirmed: removing " + serverModelId);
+
+            // The confirmation's busy check is not the last word: the row can
+            // go busy while the confirmation is being answered (a load fired
+            // from the details view, a download resumed). Re-check the row's
+            // own state before touching anything — a resident, loading or
+            // downloading model is never deleted under its driver's feet. A
+            // PAUSED download is the exception: its cancel is still unwinding
+            // (IsDownloading lingers until the driver's abort lands) and
+            // abandoning the partial must not silently no-op on it.
+            if (item.IsLoaded || item.IsLoading || (item.IsDownloading && !item.DownloadPaused))
             {
-                Log.Info("model file already gone; removing the ghost row: " + serverModelId);
-                _localByServerId.Remove(serverModelId);
-                LocalModels.Remove(item);
-                UpdateEmptyState();
-                if (PruneModelSettings(serverModelId))
-                    Settings.Current.Save();
-                // A leftover artifact in the app-owned managed models dir (an
-                // import fixture the router's scan keeps listing) IS the
-                // row's source — remove it too, or every rescan re-adds the
-                // row no matter how often it is deleted.
-                LlamaManager.Shared.RemoveManagedModelArtifact(serverModelId);
-                _ = LlamaManager.Shared.ReloadModelPresetsAsync();
-                return true;
+                Log.Debug("ignored delete (busy)");
+                return false;
             }
 
-            Log.Warn("server rejected delete for " + ((IModel)item).ServerModelId);
+            // A download in ANY state (in flight, paused, a restored first
+            // download) is deleted through the router's DELETE alone: it
+            // removes the server-side record and the partial files, and it
+            // works whatever the classification says — an incomplete fixture
+            // without removal metadata is still the server's to drop. No
+            // classification and no ghost cleanup here: on a failed DELETE
+            // the row goes only where a fresh /models list positively proves
+            // the server already discarded the record (below).
+            if (item.DownloadCancellation is not null || item.IsDownloading ||
+                item.DownloadPaused || item.PendingFirstDownload)
+            {
+                // A detection racing the delete must not repopulate the
+                // settings entry the prune removes (or reload the presets it
+                // drains) — the same gate as the settled flows below. The live
+                // hold covers the delete and its prune; a LANDED delete (or a
+                // record positively gone) hands over to MarkDeleted's
+                // time-bounded hold, an abort releases with Unsuppress.
+                var deleted = false;
+                DraftHeadDetection.Suppress(serverModelId);
+                try
+                {
+                    deleted = await LlamaManager.Shared.DeleteModelAsync(item);
+                    if (deleted)
+                    {
+                        if (PruneModelSettings(serverModelId))
+                        {
+                            Settings.Current.Save();
+                            _ = ReloadPresetsForDeleteAsync();
+                        }
+                        _localByServerId.Remove(serverModelId);
+                        LocalModels.Remove(item);
+                        UpdateEmptyState();
+                        return true;
+                    }
+                    // A refused DELETE does not always mean the record
+                    // survives: an older server rejects the call for an
+                    // interrupted entry it has already discarded. A fresh list
+                    // that no longer carries the id is the positive proof —
+                    // without it the abandoned row would strand forever (the
+                    // missing-row sweep never sees an absent record). Only a
+                    // FIRST download qualifies: a settled model's row keeps
+                    // its file and must outlive a transient refusal. The match
+                    // is on the download identity (SameDownloadModel), never
+                    // the exact key: the router may list a mid-download model
+                    // under its bare repo while the row's id carries a quant
+                    // (or the reverse) — an exact-id compare would mistake a
+                    // still-listed record for absent.
+                    if (item.PendingFirstDownload)
+                    {
+                        var models = await LlamaManager.Shared.TryGetModelsAsync();
+                        if (models is not null &&
+                            !models.Any(m => LlamaManager.SameDownloadModel(m.Id, serverModelId)))
+                        {
+                            Log.Info("download record already gone from /models; removing the row: " + serverModelId);
+                            deleted = true;
+                            // Reference-based: drops the row under every key
+                            // it was ever adopted under, quantified or bare.
+                            RemovePendingDownloadRow(item);
+                            if (PruneModelSettings(serverModelId))
+                            {
+                                Settings.Current.Save();
+                                _ = ReloadPresetsForDeleteAsync();
+                            }
+                            return true;
+                        }
+                    }
+                    Log.Warn("could not delete the download record for " + serverModelId);
+                    return false;
+                }
+                finally
+                {
+                    if (deleted) DraftHeadDetection.MarkDeleted(serverModelId);
+                    else DraftHeadDetection.Unsuppress(serverModelId);
+                }
+            }
+
+            var reportedPath = item.FilePath;
+
+            // Ownership next: an enrolled folder model or a model with a user
+            // override section is the user's — never deleted. Re-classified
+            // from the row's own server truth: the flags can move under a live
+            // row since it was built.
+            var kind = LlamaManager.Shared.GetModelDeleteKind(
+                serverModelId, item.CanRemove, item.Source, item.FilePath);
+
+            // An explicit managed report: the row's report names a file in the
+            // app-owned managed models dir — the app owns that artifact and
+            // only the managed file delete may act on it. Anything else would
+            // be an independent, id-based destructive cleanup on a path the
+            // report merely remembers.
+            var explicitManagedReport =
+                string.Equals(item.Source, "models_dir", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(item.FilePath);
+
+            if (kind == LlamaManager.ModelDeleteKind.ManagedLocal)
+            {
+                // An app-managed import the router's DELETE never accepts:
+                // remove the file directly — the server-reported path when it
+                // names the artifact, else the id-shaped file. The model's
+                // settings entries must not outlive it: they render into the
+                // --models-preset INI the router now ALWAYS launches with, and
+                // a section for a deleted model would re-list it as a loadable
+                // ghost.
+                if (LlamaManager.Shared.DeleteManagedModelFile(serverModelId, reportedPath))
+                {
+                    _localByServerId.Remove(serverModelId);
+                    LocalModels.Remove(item);
+                    UpdateEmptyState();
+                    if (PruneModelSettings(serverModelId))
+                        Settings.Current.Save();
+                    _ = ReloadPresetsForDeleteAsync();
+                    return true;
+                }
+                // A refused managed delete NEVER falls through to the id-based
+                // artifact cleanup below: the refusal is the report's verdict
+                // — a stale path whose entry is gone while a sibling
+                // replacement remains — and an independent recursive delete by
+                // id would take the replacement with it. The row simply stays.
+                Log.Warn("could not remove the managed model file for " + serverModelId);
+                return false;
+            }
+            else if (explicitManagedReport)
+            {
+                // A stale managed report the classification refuses to see as
+                // managed (a missing model/old.gguf report it downgrades to
+                // NotDeletable) is still that report's verdict: NEVER fall
+                // through to the id-based cleanup below — it would recurse
+                // into {id}/ and take any replacement with it. The row simply
+                // stays until the report heals.
+                Log.Warn("managed model report is not deletable as managed; refusing id-based cleanup for " + serverModelId);
+                return false;
+            }
+            else if (kind == LlamaManager.ModelDeleteKind.ServerCache)
+            {
+                // A detection racing the delete must not repopulate the
+                // settings entry the prune removes (or reload the presets it
+                // drains) — the same gate as the preset-masked flow below.
+                // The live hold covers the delete and its prune; a LANDED
+                // delete hands over to MarkDeleted's time-bounded hold.
+                var deleted = false;
+                DraftHeadDetection.Suppress(serverModelId);
+                try
+                {
+                    deleted = await LlamaManager.Shared.DeleteModelAsync(item);
+                    // The model's settings entries must not outlive it (see
+                    // above): a surviving preset section would re-list the
+                    // deleted model as a loadable ghost.
+                    if (deleted && PruneModelSettings(serverModelId))
+                    {
+                        Settings.Current.Save();
+                        _ = ReloadPresetsForDeleteAsync();
+                    }
+                }
+                finally
+                {
+                    if (deleted) DraftHeadDetection.MarkDeleted(serverModelId);
+                    else DraftHeadDetection.Unsuppress(serverModelId);
+                }
+
+                if (deleted)
+                {
+                    _localByServerId.Remove(serverModelId);
+                    LocalModels.Remove(item);
+                    UpdateEmptyState();
+                    return true;
+                }
+            }
+            else if (kind == LlamaManager.ModelDeleteKind.CacheWithPreset)
+            {
+                // A cached model the preset merge relabeled: the
+                // router's DELETE only accepts source=cache, and a
+                // preset reload keeps the stale label (upstream
+                // re-derives the source only for spawned entries).
+                // Pruning the model's preset sections and restarting
+                // the app-managed server rebuilds the router's source
+                // map from the pruned INI on its first load — the
+                // DELETE then lands on a plain cache model. Every
+                // outcome but a landed DELETE rolls the settings back
+                // (see DeleteWithPresetPruneAsync).
+                //
+                // A detection racing the delete must not repopulate the
+                // settings entry the delete prunes (or reload the presets it
+                // drains). MarkDeleted releases the live hold and hands over
+                // to its time-bounded hold (a queued detection would
+                // otherwise resurrect the entry); the abort path releases
+                // with Unsuppress — exactly one release per Suppress, so the
+                // id is never uncovered in between.
+                long verifiedRevision = 0;
+                var deleted = false;
+                DraftHeadDetection.Suppress(serverModelId);
+                try
+                {
+                    deleted = await DeleteWithPresetPruneAsync(
+                        serverModelId,
+                        SnapshotModelSettings,
+                        PruneModelSettings,
+                        () => Settings.Current.Save(),
+                        RestoreModelSettings,
+                        async () =>
+                        {
+                            // The restart must not unload a model that went
+                            // busy since the row's classification — checked
+                            // against a FRESH list, not the poller's cached
+                            // snapshot, and only a SUCCESSFUL fetch may
+                            // authorize the restart (a failed discovery is
+                            // never "nothing busy"). Any busy model blocks it
+                            // — including the target itself, which may have
+                            // gone loaded or downloading mid-flow.
+                            var models = await LlamaManager.Shared.TryGetModelsAsync();
+                            return models is not null &&
+                                !models.Any(m => m.IsLoaded || m.IsLoading || m.IsDownloading);
+                        },
+                        RestartServerForDeleteAsync,
+                        async () =>
+                        {
+                            // The DELETE is bound to the identity this very
+                            // verification confirmed: a server swapped under
+                            // the flow between here and the DELETE must never
+                            // receive it.
+                            var check = await LlamaManager.Shared.IsModelRemovableAsync(serverModelId);
+                            if (check.Removable) verifiedRevision = check.IdentityRevision;
+                            return check.Removable;
+                        },
+                        () => LlamaManager.Shared.DeleteModelAsync(item, verifiedRevision));
+                }
+                finally
+                {
+                    if (deleted) DraftHeadDetection.MarkDeleted(serverModelId);
+                    else DraftHeadDetection.Unsuppress(serverModelId);
+                }
+
+                if (deleted)
+                {
+                    _localByServerId.Remove(serverModelId);
+                    LocalModels.Remove(item);
+                    UpdateEmptyState();
+                    // The prune happened BEFORE the restart — entries a racing
+                    // settings write re-added while the choreography ran must
+                    // not outlive the landed delete either (a surviving section
+                    // would re-list the deleted model as a loadable ghost).
+                    // Prune again at commit.
+                    if (PruneModelSettings(serverModelId))
+                    {
+                        Settings.Current.Save();
+                        _ = ReloadPresetsForDeleteAsync();
+                    }
+                    return true;
+                }
+            }
+
+            // A ghost last: a row whose settled file is already gone (deleted
+            // in Explorer, a folder un-enrolled while the app was off) has
+            // nothing left to delete — it is kept alive only by its settings
+            // entries' preset section. Absence must be POSITIVE: the file's
+            // own directory still exists while the file does not. A failed
+            // File.Exists or a missing local resolution alone is NOT proof of
+            // a ghost — an unavailable cache volume or a temporarily
+            // inaccessible file meets both — and this cleanup prunes settings
+            // that must never be erased for a model that still exists. Nor
+            // does a paused first download qualify (its driver owns the
+            // partial bytes and must abandon them itself): the row must be
+            // idle (no download in any state). A row with no path of its own
+            // goes only when the managed-artifact cleanup positively removed
+            // its source — a pathless row could otherwise hide a real model
+            // the resolvers simply don't reach. An explicit managed report
+            // never reaches here (above): its report is the verdict.
+            if (!explicitManagedReport &&
+                item.DownloadCancellation is null && !item.IsDownloading &&
+                !item.DownloadPaused && !item.PendingFirstDownload)
+            {
+                var reportedGone = !string.IsNullOrWhiteSpace(reportedPath) &&
+                    !System.IO.File.Exists(reportedPath) && ParentDirectoryExists(reportedPath);
+                var fileGone = (string.IsNullOrWhiteSpace(reportedPath) || reportedGone) &&
+                    LlamaManager.Shared.FindModelFilePath(serverModelId) is null;
+                if (fileGone)
+                {
+                    void RemoveGhostRow()
+                    {
+                        _localByServerId.Remove(serverModelId);
+                        LocalModels.Remove(item);
+                        UpdateEmptyState();
+                        if (PruneModelSettings(serverModelId))
+                            Settings.Current.Save();
+                    }
+
+                    if (reportedGone)
+                    {
+                        Log.Info("model file already gone; removing the ghost row: " + serverModelId);
+                        RemoveGhostRow();
+                        // A leftover artifact in the app-owned managed models
+                        // dir (an import fixture the router's scan keeps
+                        // listing) IS the row's source — remove it too, or
+                        // every rescan re-adds the row no matter how often it
+                        // is deleted.
+                        LlamaManager.Shared.RemoveManagedModelArtifact(serverModelId);
+                        _ = LlamaManager.Shared.ReloadModelPresetsAsync();
+                        return true;
+                    }
+                    // The positively-identified route for a row with no path
+                    // at all: only an artifact cleanup that positively removed
+                    // its source counts. (A pathless models-dir fixture is
+                    // classified ManagedLocal and deleted above; this covers
+                    // the rows no delete path above claimed.)
+                    if (string.IsNullOrWhiteSpace(reportedPath) &&
+                        LlamaManager.Shared.RemoveManagedModelArtifact(serverModelId))
+                    {
+                        Log.Info("model file already gone; removing the ghost row: " + serverModelId);
+                        RemoveGhostRow();
+                        _ = LlamaManager.Shared.ReloadModelPresetsAsync();
+                        return true;
+                    }
+                }
+            }
+
+            // The delete didn't land — a model that still exists (a transient
+            // refusal) simply reappears from the next snapshot; a vanished one
+            // is caught by the ghost check above on the next attempt.
+            Log.Warn("server rejected delete for " + serverModelId);
             return false;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="path"/>'s parent directory exists — the
+        /// positive half of "the file is positively gone": a file whose own
+        /// directory is missing is no proof of deletion (an unavailable
+        /// volume or a moved folder looks the same from here).
+        /// </summary>
+        private static bool ParentDirectoryExists(string path)
+        {
+            var parent = System.IO.Path.GetDirectoryName(path);
+            return !string.IsNullOrEmpty(parent) && System.IO.Directory.Exists(parent);
+        }
+
+        /// <summary>
+        /// The preset-masked cache row's delete choreography, every
+        /// collaborator injectable (and thus unit-testable): snapshot the
+        /// model's settings entries, prune them, save, and restart the
+        /// app-managed server so its first load rebuilds the router's source
+        /// map from the pruned preset (a plain preset reload keeps the stale
+        /// <c>source=preset</c> label — and a stale preset with no app
+        /// settings needs the restart just the same, so it is never skipped).
+        /// The DELETE is attempted only after the restart has landed AND the
+        /// model still verifies as the router's own removable cache entry
+        /// (<paramref name="verify"/>) — a restart can adopt a replacement
+        /// server, and against one the DELETE could hit the wrong process or
+        /// the wrong entry. <paramref name="canRestart"/> gates every restart,
+        /// including the rollback ones: a restart while some other model went
+        /// busy would unload it and orphan its download. Every outcome but a
+        /// landed DELETE puts the settings back: a failed save aborts before
+        /// the restart; a refused or failed restart rolls the prune back and
+        /// skips the delete; a failed verification, or a failed delete after
+        /// a successful restart, rolls back and restarts again (the server
+        /// must not keep running the pruned preset — and the restored one
+        /// only takes effect once it re-reads it). A rollback save that fails
+        /// is logged — the restore happened, only its persistence did not.
+        /// Returns whether the model was deleted.
+        /// </summary>
+        internal static async Task<bool> DeleteWithPresetPruneAsync(
+            string serverModelId,
+            Func<string, (int? Context, string? SpecType)> snapshot,
+            Func<string, bool> prune,
+            Func<bool> save,
+            Action<string, (int? Context, string? SpecType)> restore,
+            Func<Task<bool>> canRestart,
+            Func<Task<bool>> restart,
+            Func<Task<bool>> verify,
+            Func<Task<bool>> delete)
+        {
+            var saved = snapshot(serverModelId);
+            var pruned = prune(serverModelId);
+            if (pruned && !save())
+            {
+                // The prune never reached disk — put the settings back before
+                // anything can read the half-pruned state.
+                restore(serverModelId, saved);
+                save();
+                return false;
+            }
+
+            if (!await canRestart())
+            {
+                // Another model went busy since the row's classification —
+                // abort before touching the server and put the prune back.
+                if (pruned)
+                {
+                    restore(serverModelId, saved);
+                    if (!save()) Log.Warn("settings save failed after delete rollback");
+                }
+                return false;
+            }
+
+            if (!await restart())
+            {
+                // The pruned preset never reached the router — put the
+                // settings back before anything else can read them. No
+                // DELETE: it could land against a replacement server that
+                // knows nothing of the prune.
+                if (pruned)
+                {
+                    restore(serverModelId, saved);
+                    if (!save()) Log.Warn("settings save failed after delete rollback");
+                }
+                return false;
+            }
+
+            if (!await verify())
+            {
+                // The restart landed, but the model no longer verifies as the
+                // router's own removable cache entry — the DELETE would hit a
+                // server or an entry the prune was not made for. Put the
+                // settings back and restart the still-running server once
+                // more (while that is still ours to make) so it re-reads the
+                // restored preset instead of keeping the pruned one; no
+                // DELETE.
+                if (pruned)
+                {
+                    restore(serverModelId, saved);
+                    if (!save()) Log.Warn("settings save failed after delete rollback");
+                    if (await canRestart()) await restart();
+                }
+                return false;
+            }
+
+            if (await delete()) return true;
+
+            if (pruned)
+            {
+                // The server is running the pruned preset for a model that is
+                // still on disk — roll the settings back and restart it once
+                // more so its next load sees them (only while the restart is
+                // still ours to make).
+                restore(serverModelId, saved);
+                if (!save()) Log.Warn("settings save failed after delete rollback");
+                if (await canRestart()) await restart();
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// The restart step of the preset-masked delete (see
+        /// <see cref="DeleteWithPresetPruneAsync"/>): best-effort — a failure
+        /// is logged and reported, never thrown at the delete flow.
+        /// </summary>
+        internal static async Task<bool> RestartServerForDeleteAsync()
+        {
+            try
+            {
+                return await LlamaManager.Shared.RestartServerAsync();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn(ex, "server restart after delete step failed");
+                return false;
+            }
         }
 
         // ----- Model details view -----
@@ -2171,9 +2732,9 @@ namespace LlamaApp.Views
         /// slow one only delays the load, never skips it.
         /// </summary>
         private async Task LoadAndWatchWithDraftHeadsAsync(
-            ModelItem item, string modelId, Task<string?> draftHeads)
+            ModelItem item, string modelId, Task<string?> draftHeads, long draftGen)
         {
-            await DraftHeadDetection.ApplyDetectedAsync(modelId, draftHeads);
+            await DraftHeadDetection.ApplyDetectedAsync(modelId, draftHeads, draftGen);
             await LoadAndWatchAsync(item);
         }
 
@@ -2722,8 +3283,8 @@ namespace LlamaApp.Views
 
             foreach (var sm in serverModels)
             {
-                if (!_localByServerId.TryGetValue(sm.Id, out var item) &&
-                    (item = FindLocalByRepo(sm.Id)) is not null)
+                ModelItem? item;
+                if (!_localByServerId.TryGetValue(sm.Id, out item))
                 {
                     // Exact-match miss, but a row for the same repo exists: the
                     // server ids a mid-download model by its bare repo (the quant
@@ -2731,7 +3292,17 @@ namespace LlamaApp.Views
                     // moved from Recommended is keyed repo:catalogQuant. Adopt
                     // the server's id — adding a row here would show the model
                     // twice for the whole download (and leave a stale row after).
-                    AdoptServerId(item, sm.Id);
+                    // Only a row whose quant identity allows it (see
+                    // CanAdoptServerId): a row of a different quant is a
+                    // different build and keeps its own identity — this server
+                    // model gets its own entry below.
+                    var found = FindLocalByRepo(sm.Id);
+                    if (found is not null && CanAdoptServerId(sm.Id, found.Quant,
+                            found.IsDownloading || found.DownloadCancellation is not null))
+                    {
+                        AdoptServerId(found, sm.Id);
+                        item = found;
+                    }
                 }
 
                 if (item is not null)
@@ -2741,9 +3312,15 @@ namespace LlamaApp.Views
                     // download) learn their on-disk path here — it drives the
                     // row's "reveal in Explorer" button. Resolution retries on
                     // every reconcile until it succeeds (the enrolled-folder
-                    // scan map may fill in after the row was built).
-                    if (item.FilePath is null)
-                        item.FilePath = sm.Path ?? LlamaManager.Shared.FindModelFilePath(sm.Id);
+                    // scan map may fill in after the row was built), and a
+                    // server-reported path that moved replaces the stale one
+                    // (a delete must follow the file, not the memory of it).
+                    // BEFORE the delete sync: classifying first would compare
+                    // the old path against the cache of the old path, skip the
+                    // re-classification a moved file needs, and leave the row
+                    // classified against a file it no longer names.
+                    RefreshRowFilePath(item, sm);
+                    SyncServerDeleteState(item, sm);
 
                     // Only a complete cached model is no longer a pending first
                     // download. An interrupted one remains pending and resumable.
@@ -2984,6 +3561,74 @@ namespace LlamaApp.Views
         }
 
         /// <summary>
+        /// Reads a model's per-model settings entries (context length /
+        /// speculative type) under the dictionaries' locks, so a delete that
+        /// prunes them can put them back if it turns out not to have deleted
+        /// anything. Null fields mean "there was nothing".
+        /// </summary>
+        internal static (int? Context, string? SpecType) SnapshotModelSettings(string id)
+        {
+            int? context = null;
+            var contexts = Settings.Current.ModelContextLengths;
+            lock (contexts)
+            {
+                if (contexts.TryGetValue(id, out var c)) context = c;
+            }
+            string? specType = null;
+            var specTypes = Settings.Current.ModelSpeculativeTypes;
+            lock (specTypes)
+            {
+                if (specTypes.TryGetValue(id, out var s)) specType = s;
+            }
+            return (context, specType);
+        }
+
+        /// <summary>
+        /// Puts back what <see cref="SnapshotModelSettings"/> read — the
+        /// inverse of a prune after a delete that failed. Each field is
+        /// restored only while the id has NO current entry: the rollback of an
+        /// earlier snapshot must never overwrite a newer selection the user
+        /// made while the delete choreography ran. Mutations take the
+        /// dictionaries' locks (see <see cref="PruneModelSettings"/>).
+        /// </summary>
+        internal static void RestoreModelSettings(string id, (int? Context, string? SpecType) saved)
+        {
+            if (saved.Context is { } context)
+            {
+                var contexts = Settings.Current.ModelContextLengths;
+                lock (contexts)
+                {
+                    if (!contexts.ContainsKey(id)) contexts[id] = context;
+                }
+            }
+            if (saved.SpecType is { } specType)
+            {
+                var specTypes = Settings.Current.ModelSpeculativeTypes;
+                lock (specTypes)
+                {
+                    if (!specTypes.ContainsKey(id)) specTypes[id] = specType;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Re-renders the --models-preset INI and asks the router to re-read
+        /// after a delete changed the settings — best-effort: a reload
+        /// failure never fails the delete itself.
+        /// </summary>
+        internal static async Task ReloadPresetsForDeleteAsync()
+        {
+            try
+            {
+                await LlamaManager.Shared.ReloadModelPresetsAsync();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn(ex, "could not reload model presets after delete");
+            }
+        }
+
+        /// <summary>
         /// Starts (once per row) an SSE progress watch for a download the app did
         /// not start itself. The watch only feeds <see cref="ModelItem.DownloadFraction"/>;
         /// state transitions stay with the poller. It stops by itself when the
@@ -3067,9 +3712,12 @@ namespace LlamaApp.Views
         /// keyed <c>repo:quant</c> (e.g. moved from Recommended on tap).
         ///
         /// <para>When several rows share the repo (multiple quants installed),
-        /// an exact quant match wins; a bare-repo id (mid-download) prefers a
-        /// row that is itself mid-download, so the transient id never steals
-        /// another quant's key and duplicates the model in the list.</para>
+        /// a row carrying a DIFFERENT quant is a different build and is never
+        /// matched (downloading Q8_0 must not steal the Q4_0 row, and
+        /// vice-versa). Among the remaining candidates an exact quant match
+        /// wins; a bare-repo id (mid-download) prefers a row that is itself
+        /// mid-download, so the transient id never duplicates the model in the
+        /// list.</para>
         /// </summary>
         private ModelItem? FindLocalByRepo(string serverId)
         {
@@ -3079,6 +3727,13 @@ namespace LlamaApp.Views
             {
                 var (rowRepo, rowQuant) = SplitServerId(key);
                 if (!string.Equals(rowRepo, repo, StringComparison.OrdinalIgnoreCase)) continue;
+
+                // Both ids carry a quant and they disagree — a different build
+                // of the same repo, never this id's row: the server model gets
+                // its own entry instead of stealing the row.
+                if (quant.Length > 0 && rowQuant.Length > 0 &&
+                    !string.Equals(rowQuant, quant, StringComparison.OrdinalIgnoreCase))
+                    continue;
 
                 // Both ids carry a quant and they agree — exact hit.
                 if (quant.Length > 0 && rowQuant.Length > 0 &&
@@ -3099,7 +3754,8 @@ namespace LlamaApp.Views
         /// resolved quant once the id carries one (mid-download ids are bare
         /// repos) — <c>/models/load</c> and <c>DELETE /models/{name}</c> must use
         /// the server's real id, which can differ from the catalog quant the row
-        /// was tapped with.
+        /// was tapped with. Callers only hand in rows <see cref="CanAdoptServerId"/>
+        /// allows — a row of a different quant is a different build and stays put.
         /// </summary>
         private void AdoptServerId(ModelItem item, string serverId)
         {

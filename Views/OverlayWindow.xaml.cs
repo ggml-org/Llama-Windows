@@ -89,12 +89,33 @@ public sealed partial class OverlayWindow : Window
     /// WebView2's CoreWebView2 comes up (CoreWebView2Initialized fires for
     /// the implicit initialization triggered by the first Source assignment),
     /// register a resource filter for the server origin and add the
-    /// <c>Authorization</c> header to every request the WebUI makes — the
-    /// splash never appears and the key never leaves the process's memory as
-    /// a URL.
+    /// <c>Authorization</c> header to the WebUI's requests to that origin —
+    /// the splash never appears and the key never leaves the process's memory
+    /// as a URL.
+    ///
+    /// <para>The endpoint and its key are live settings (Settings → Llama):
+    /// the filter is reinstalled whenever the launch settings change (see
+    /// <see cref="RefreshWebUiAuth"/>), so requests authenticate against the
+    /// CURRENT endpoint rather than the one that happened to be configured
+    /// when the prewarmed WebView2 came up.</para>
     /// </summary>
     private void AttachWebUiAuthHeader()
     {
+        // The same source App applies a Settings save through (see
+        // App.ApplyLlamaSettingsAsync → LlamaManager.ApplyLaunchSettings) — on
+        // the UI thread, where the refresh must run SYNCHRONOUSLY: the filter
+        // and its credential are replaced before ApplyLaunchSettings returns,
+        // so no request delivered after the change can still carry the old
+        // key. Only a change raised off the UI thread is deferred to it
+        // (WebView2 filter calls must run there); the requests in between are
+        // covered by the injection-time live-settings check below (see
+        // OnWebResourceRequested).
+        LlamaManager.Shared.LaunchSettingsChanged += (sender, e) =>
+            OverlayWebUiAuthState.RefreshOnUiThread(
+                _dispatcher.HasThreadAccess,
+                RefreshWebUiAuth,
+                refresh => _dispatcher.TryEnqueue(refresh.Invoke));
+
         ModelWebUi.CoreWebView2Initialized += (sender, e) =>
         {
             if (e.Exception is not null)
@@ -103,18 +124,91 @@ public sealed partial class OverlayWindow : Window
                 return;
             }
 
-            var key = LlamaManager.Shared.ApiKey;
             var core = ModelWebUi.CoreWebView2;
-            if (key is null || core is null) return; // loopback bind — no auth
+            if (core is null) return;
 
-            var origin =
-                $"http://{LlamaManager.Shared.ConnectAddress}:{LlamaManager.Shared.ServerPort}/*";
-            core.AddWebResourceRequestedFilter(
-                origin, Microsoft.Web.WebView2.Core.CoreWebView2WebResourceContext.All);
-            core.WebResourceRequested += (s, args) =>
-                args.Request.Headers.SetHeader("Authorization", $"Bearer {key}");
-            Common.Log.Info("overlay webview: API-key header attached for the authenticated WebUI");
+            // The authorization filter's per-request injection
+            // (RefreshWebUiAuth (re)installs the filter).
+            core.WebResourceRequested += OnWebResourceRequested;
+
+            RefreshWebUiAuth();
         };
+    }
+
+    // The authorization filter currently installed and the credential it
+    // authenticates with (none — the default loopback bind needs no auth):
+    // OverlayWebUiAuthState owns the replacement choreography (the stale key
+    // is dropped BEFORE the old filter is removed, so a removal failure
+    // cannot retain stale authorization) and the per-request decision (a
+    // request queued against a superseded origin never receives the current
+    // key). A refresh replaces the pair, so the WebUI's requests carry
+    // exactly one, current credential — never a stack of filters.
+    private readonly OverlayWebUiAuthState _authState = new();
+
+    /// <summary>
+    /// (Re)installs the WebView2's authorization filter for the CURRENT
+    /// launch settings — the server origin and the API key — uninstalling the
+    /// previously installed filter first (filters stack otherwise). Runs when
+    /// the launch settings change and when the CoreWebView2 comes up; a
+    /// refresh while it is still initializing is a no-op that the
+    /// initialization hook completes.
+    /// </summary>
+    private void RefreshWebUiAuth()
+    {
+        try
+        {
+            var core = ModelWebUi.CoreWebView2;
+            if (core is null) return;
+
+            // The three-argument overloads (the two-argument pair is
+            // deprecated); the context + request-source scope must match
+            // between add and remove. The filter URI is built from the
+            // canonical URI authority — the default HTTP port is omitted — so
+            // it matches the normalized URLs WebView2 compares requests
+            // against.
+            var context = Microsoft.Web.WebView2.Core.CoreWebView2WebResourceContext.All;
+            var sources = Microsoft.Web.WebView2.Core.CoreWebView2WebResourceRequestSourceKinds.All;
+            var staleRemoved = _authState.Refresh(
+                LlamaManager.Shared.ConnectAddress,
+                LlamaManager.Shared.ServerPort,
+                LlamaManager.Shared.ApiKey,
+                filterUri => core.AddWebResourceRequestedFilter(filterUri, context, sources),
+                filterUri => core.RemoveWebResourceRequestedFilter(filterUri, context, sources));
+
+            if (!staleRemoved)
+                Common.Log.Warn(
+                    "overlay webview: removing the previous authorization filter failed; its key was dropped regardless");
+            if (_authState.IsArmed)
+                Common.Log.Info("overlay webview: API-key header attached for the authenticated WebUI");
+        }
+        catch (Exception ex)
+        {
+            // The CoreWebView2 getter can fault while initialization is in
+            // flight — the initialization hook re-runs this once it is up.
+            Common.Log.Warn(ex, "overlay webview: refreshing the authorization filter failed");
+        }
+    }
+
+    /// <summary>The request side of the authorization filter: attach the
+    /// bearer token for requests the armed endpoint actually owns. A request
+    /// queued against a previous origin (a settings change raced its
+    /// delivery) must never receive the current key — and neither must one
+    /// delivered while a settings change is still in flight: the LIVE settings
+    /// are read here, at injection time, and a credential they no longer back
+    /// is dropped instead of sent (see
+    /// <see cref="OverlayWebUiAuthState.AuthorizationFor(string?, string, int, string?)"/>).</summary>
+    private void OnWebResourceRequested(
+        Microsoft.Web.WebView2.Core.CoreWebView2 sender,
+        Microsoft.Web.WebView2.Core.CoreWebView2WebResourceRequestedEventArgs args)
+    {
+        if (_authState.AuthorizationFor(
+                args.Request.Uri,
+                LlamaManager.Shared.ConnectAddress,
+                LlamaManager.Shared.ServerPort,
+                LlamaManager.Shared.ApiKey) is { } authorization)
+        {
+            args.Request.Headers.SetHeader("Authorization", authorization);
+        }
     }
 
     // ---- Shared-payload delivery (Windows share sheet) ----

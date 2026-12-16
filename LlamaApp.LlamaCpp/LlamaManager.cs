@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Linq;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -340,6 +341,36 @@ public sealed class LlamaManager
     }
 
     /// <summary>
+    /// How (or whether) a server-listed model can be deleted. The router's
+    /// <c>DELETE /models</c> removes only models whose reported
+    /// <c>source</c> is the cache: the models-preset merge rewrites a cached
+    /// model's source to <c>preset</c> (see
+    /// <see cref="GetModelDeleteKind(ServerModel)"/>), and a preset reload
+    /// alone never fixes the label — upstream re-derives <c>source</c> only
+    /// for spawned entries and keeps the stale label on the rest. A
+    /// preset-masked cache model is therefore deleted through the
+    /// prune-and-restart flow (prune its preset sections, restart the
+    /// app-managed server so its first load rebuilds the router's source map
+    /// from the pruned INI, then <c>DELETE /models</c>) — or kept entirely.
+    /// </summary>
+    public enum ModelDeleteKind
+    {
+        /// <summary>Router-owned cache model — <c>DELETE /models</c> removes it.</summary>
+        ServerCache,
+        /// <summary>A cache model the preset merge relabeled <c>preset</c>:
+        /// prune its preset sections and restart the app-managed server so the
+        /// router's first load reclassifies it as plain cache — then
+        /// <c>DELETE /models</c> removes it.</summary>
+        CacheWithPreset,
+        /// <summary>An app-managed import in <see cref="ManagedModelsDir"/>:
+        /// delete the file directly.</summary>
+        ManagedLocal,
+        /// <summary>Not ours to delete (enrolled folder, user override
+        /// section, or no file the app owns).</summary>
+        NotDeletable,
+    }
+
+    /// <summary>
     /// Default port the local llama server listens on when the user hasn't
     /// configured one (mirrored by <c>Settings.ServerPort</c> in the app project).
     /// </summary>
@@ -507,6 +538,18 @@ public sealed class LlamaManager
     public string? CustomServeArguments { get; set; }
 
     /// <summary>
+    /// Whether the app launches the llama server with <c>--agent</c>,
+    /// enabling llama.cpp's built-in agent tools and CORS proxy. Defaults to
+    /// true. Set by the caller (App.OnLaunched reads it from
+    /// <c>Settings.Current.AgentModeEnabled</c>) — kept here rather than
+    /// reading <c>Settings</c> directly to avoid a circular project dependency.
+    /// Only affects servers the app launches: an adopted already-running
+    /// server keeps whatever arguments it was started with, and a changed
+    /// value takes effect on the next server start.
+    /// </summary>
+    public bool AgentModeEnabled { get; set; } = true;
+
+    /// <summary>
     /// Per-model context-length preferences (keyed by server model id,
     /// <c>repo:quant</c>), rendered into a llama.cpp <c>--models-preset</c> INI
     /// at server launch so the router spawns each child with its chosen
@@ -609,6 +652,15 @@ public sealed class LlamaManager
     // RAM). The gate serializes launches within one process; cross-instance
     // races are handled by the retrying adoption probe (see WaitForReachableAsync).
     private readonly SemaphoreSlim _ensureGate = new(1, 1);
+
+    // Single-flight guard for the install script itself (InstallWithResultAsync,
+    // including the attempts EnsureLlamaOrDownloadAsync runs from inside the
+    // lifecycle above): two concurrent install.ps1 runs race over the same
+    // install dir and scratch dir. Deliberately a SECOND gate — the ensure
+    // lifecycle calls the installer while holding _ensureGate, so sharing it
+    // would self-deadlock, while this one serializes every install attempt
+    // whoever starts it.
+    private readonly SemaphoreSlim _installGate = new(1, 1);
 
     // Single-flight guard for WriteContextPresetsIniAsync: a server start and
     // a concurrent reload (settings change racing a launch) both write the
@@ -813,6 +865,17 @@ public sealed class LlamaManager
     public event EventHandler? StateChanged;
 
     /// <summary>
+    /// Raised by <see cref="ApplyLaunchSettings"/> whenever the live launch
+    /// settings change — the endpoint (port, listen address, API key) and/or
+    /// the launch flags and launch environment. Subscribers that cache values
+    /// derived from them (the chat overlay's WebView2 authorization filter)
+    /// re-read the new snapshot on it. Handler throws are logged and swallowed
+    /// (same rule as <see cref="ModelsChanged"/>): the apply must complete
+    /// regardless.
+    /// </summary>
+    public event EventHandler? LaunchSettingsChanged;
+
+    /// <summary>
     /// Raised by the supervisor loop (see <see cref="SupervisorLoopAsync"/>) on a
     /// background thread with a fresh <c>GET /models</c> snapshot while the server
     /// is <see cref="ServerState.Running"/>. Publishing is change-gated: the event
@@ -884,7 +947,7 @@ public sealed class LlamaManager
     /// Snapshot of the settings that shape the server process at launch: the
     /// endpoint (<see cref="ServerPort"/>, <see cref="ListenAddress"/>,
     /// <see cref="ApiKey"/>), the launch flags (idle unload, models-max, KV
-    /// cache types, custom arguments) and the launch environment (HF cache
+    /// cache types, custom arguments, agent mode) and the launch environment (HF cache
     /// directory, HF token). <see cref="ApplyLaunchSettings"/> diffs a fresh
     /// snapshot against the live one. Not the preset-INI channel (context
     /// lengths, spec types, enrolled folders) — those reach a running server
@@ -900,7 +963,8 @@ public sealed class LlamaManager
         int MaxLoadedModels,
         string CacheTypeK,
         string CacheTypeV,
-        string? CustomServeArguments);
+        string? CustomServeArguments,
+        bool AgentModeEnabled);
 
     /// <summary>
     /// The endpoint part of a snapshot: a change here means the REST client
@@ -923,12 +987,14 @@ public sealed class LlamaManager
            || a.MaxLoadedModels != b.MaxLoadedModels
            || a.CacheTypeK != b.CacheTypeK
            || a.CacheTypeV != b.CacheTypeV
-           || a.CustomServeArguments != b.CustomServeArguments;
+           || a.CustomServeArguments != b.CustomServeArguments
+           || a.AgentModeEnabled != b.AgentModeEnabled;
 
     /// <summary>The live values as a <see cref="LaunchSettings"/> snapshot.</summary>
     internal LaunchSettings CurrentLaunchSettings => new(
         ServerPort, ListenAddress, ApiKey, CacheDirectory, HuggingFaceToken,
-        IdleUnloadSeconds, MaxLoadedModels, CacheTypeK, CacheTypeV, CustomServeArguments);
+        IdleUnloadSeconds, MaxLoadedModels, CacheTypeK, CacheTypeV, CustomServeArguments,
+        AgentModeEnabled);
 
     /// <summary>
     /// Applies a fresh settings snapshot (the user saved Settings while the
@@ -981,6 +1047,9 @@ public sealed class LlamaManager
         CacheTypeK = next.CacheTypeK;
         CacheTypeV = next.CacheTypeV;
         CustomServeArguments = next.CustomServeArguments;
+        AgentModeEnabled = next.AgentModeEnabled;
+        try { LaunchSettingsChanged?.Invoke(this, EventArgs.Empty); }
+        catch (Exception ex) { Log.Warn(ex, "LaunchSettingsChanged handler threw"); }
         return true;
     }
 
@@ -1212,66 +1281,155 @@ public sealed class LlamaManager
     /// <summary>
     /// (Re)installs the app-managed binary by downloading and executing
     /// <see cref="InstallScriptUrl"/>. Also, the retry entry point.
-    /// Cancellation (or an install budget expiring, which surfaces the same
-    /// way) abandons the attempt as if it never ran: the pre-install
+    /// Cancellation abandons the attempt as if it never ran: the pre-install
     /// <see cref="State"/> is restored — leaving <see cref="InstallState.Installing"/>
     /// behind would strand the UI's update indicator — and the
-    /// <see cref="OperationCanceledException"/> still reaches the caller.
+    /// <see cref="OperationCanceledException"/> still reaches the caller. An
+    /// install budget expiring (the script download's timeout) is NOT the
+    /// caller's cancellation: it is a failed attempt and simply returns
+    /// <see langword="false"/> (see <see cref="InstallWithResultAsync"/>).
+    /// This is the behavior-compatible wrapper over
+    /// <see cref="InstallWithResultAsync"/> for the app's normal (non-onboarding)
+    /// flow: a plain attempt without <c>REQUIRE_RUNTIME</c>, success as a bool.
     /// </summary>
     public async Task<bool> InstallAsync(CancellationToken cancel = default)
+        => (await InstallWithResultAsync(new InstallAttemptOptions(), progress: null, cancel)).Success;
+
+    /// <summary>
+    /// One installer attempt with full outcome reporting — the onboarding
+    /// entry point: the first attempt passes
+    /// <see cref="InstallAttemptOptions.RequireRuntime"/> (the install
+    /// script's child environment then carries <c>REQUIRE_RUNTIME=1</c> and
+    /// the script requires the GPU runtime), the retry omits it (the variable
+    /// is removed from the child environment so the script's own fallback
+    /// applies). Nothing is passed to the script beyond that environment, and
+    /// no GPU is ever probed by the app.
+    ///
+    /// <para>The PowerShell child's stdout and stderr are streamed live as
+    /// <see cref="InstallOutput"/> lines through <paramref name="progress"/>
+    /// and retained in the returned <see cref="InstallRunResult"/> with the
+    /// real exit code — CLIXML blocks are filtered out of both views (the raw
+    /// streams stay in the debug log) and a nonzero code is never discarded
+    /// (<see cref="InstallRunResult.ExitCode"/> is <c>-1</c> only when
+    /// PowerShell never ran: download, integrity, or start failures).
+    /// Success additionally requires the post-install binary/version proof
+    /// below: exit code 0 alone is not an installation.</para>
+    ///
+    /// <para>Cancellation mirrors <see cref="InstallAsync"/>: the pre-install
+    /// <see cref="State"/> is restored and the
+    /// <see cref="OperationCanceledException"/> still reaches the caller (no
+    /// result is fabricated). Only the caller's own token does this — a budget
+    /// expiring (the script download's timeout) is a failed attempt, reported
+    /// as a result with <see cref="InstallRunResult.ExitCode"/> <c>-1</c> and a
+    /// <see cref="InstallRunResult.FailureMessage"/>, never a cancellation.
+    /// Attempts are serialized with the rest of the install lifecycle so two
+    /// direct calls can never run the script at once — and the serialization is
+    /// acquired before any state is touched, so a queued (or cancelled while
+    /// queued) attempt can never capture — and later "restore" — the
+    /// <see cref="InstallState.Installing"/> of the attempt ahead of it.</para>
+    /// </summary>
+    public async Task<InstallRunResult> InstallWithResultAsync(
+        InstallAttemptOptions options, IProgress<InstallOutput>? progress = null, CancellationToken cancel = default)
     {
-        var priorState = State;
-        State = InstallState.Installing;
+        ArgumentNullException.ThrowIfNull(options);
+        return await RunInstallAttemptAsync(options, DownloadAndRunInstallerAsync, progress, cancel);
+    }
+
+    /// <summary>
+    /// The install-attempt lifecycle behind <see cref="InstallWithResultAsync"/>
+    /// with the process runner injected (<paramref name="runInstaller"/> is
+    /// <c>DownloadAndRunInstallerAsync</c> in production), so the gate/state
+    /// contract below is testable without downloading or spawning anything.
+    /// </summary>
+    internal async Task<InstallRunResult> RunInstallAttemptAsync(
+        InstallAttemptOptions options,
+        Func<InstallAttemptOptions, IProgress<InstallOutput>?, CancellationToken, Task<InstallerProcessRun>> runInstaller,
+        IProgress<InstallOutput>? progress,
+        CancellationToken cancel)
+    {
+        // Serialize with every install attempt — including the ones
+        // EnsureLlamaOrDownloadAsync runs while holding its own lifecycle
+        // gate: two install.ps1 runs at once race over the same install
+        // and scratch dirs and double-report state. The gate is acquired
+        // BEFORE any state is touched: a queued (or cancelled-while-queued)
+        // attempt must never capture — and later "restore" — the Installing
+        // state of the attempt ahead of it, and a cancelled wait leaves the
+        // state machine completely untouched.
+        await _installGate.WaitAsync(cancel);
         try
         {
-            await DownloadAndRunInstallerAsync(cancel);
-            // Exit code 0 = success (DownloadAndRunInstallerAsync throws
-            // otherwise): the pinned build should now be installed. Pick the
-            // active binary through the same rule as a normal resolve
-            // (PreferManagedBinary): a supported external PATH hit still wins
-            // — the install must not displace the user's own engine — while an
-            // older or unreadable external hit earlier on PATH is never
-            // reselected over the build that was just installed (that shadow
-            // is exactly the fallback this rule exists for). FindOnPath reads
-            // the registry user/machine PATH, which is what sees a PATH entry
-            // the installer just added (a child process can't update our own
-            // environment block).
-            if (await SelectBinaryAsync(FindOnPath("llama.exe"), ExistingManagedBinary(), cancel) is not { } chosen)
-                throw new IOException("Install script succeeded but 'llama' was not found on PATH.");
-            // Success is only reportable when the binary the app would launch
-            // satisfies the pinned runtime: a script that silently delivered an
-            // older build — or a result whose version cannot be read — must not
-            // be counted as installed (the next ensure would immediately
-            // reinstall). A newer external engine remains valid: the pin is a
-            // floor, not a match.
-            if (!LlamaVersion.IsPinnedOrNewer(chosen.Version))
-                throw new IOException(
-                    $"Install script succeeded but the resolved 'llama' at '{chosen.Path}' is not " +
-                    $"{LlamaVersion.LLAMA_VERSION} or newer (version '{chosen.Version ?? "<unreadable>"}').");
-            BinaryPath = chosen.Path;
-            CurrentOrigin = IsManagedPath(BinaryPath) ? Origin.Managed : Origin.External;
-            Version = chosen.Version;
-            State = InstallState.Idle;
-            return true;
+            var priorState = State;
+            State = InstallState.Installing;
+            var exitCode = -1;
+            var stdout = string.Empty;
+            var stderr = string.Empty;
+            try
+            {
+                var run = await runInstaller(options, progress, cancel);
+                exitCode = run.ExitCode;
+                stdout = run.Stdout;
+                stderr = run.Stderr;
+                if (run.ExitCode != 0)
+                    throw new IOException($"install.ps1 exited with code {run.ExitCode}.\n{run.Stderr}");
+                // Exit code 0 = success: the pinned build should now be installed. Pick the
+                // active binary through the same rule as a normal resolve
+                // (PreferManagedBinary): a supported external PATH hit still wins
+                // — the install must not displace the user's own engine — while an
+                // older or unreadable external hit earlier on PATH is never
+                // reselected over the build that was just installed (that shadow
+                // is exactly the fallback this rule exists for). FindOnPath reads
+                // the registry user/machine PATH, which is what sees a PATH entry
+                // the installer just added (a child process can't update our own
+                // environment block).
+                if (await SelectBinaryAsync(FindOnPath("llama.exe"), ExistingManagedBinary(), cancel) is not { } chosen)
+                    throw new IOException("Install script succeeded but 'llama' was not found on PATH.");
+                // Success is only reportable when the binary the app would launch
+                // satisfies the pinned runtime: a script that silently delivered an
+                // older build — or a result whose version cannot be read — must not
+                // be counted as installed (the next ensure would immediately
+                // reinstall). A newer external engine remains valid: the pin is a
+                // floor, not a match.
+                if (!LlamaVersion.IsPinnedOrNewer(chosen.Version))
+                    throw new IOException(
+                        $"Install script succeeded but the resolved 'llama' at '{chosen.Path}' is not " +
+                        $"{LlamaVersion.LLAMA_VERSION} or newer (version '{chosen.Version ?? "<unreadable>"}').");
+                BinaryPath = chosen.Path;
+                CurrentOrigin = IsManagedPath(BinaryPath) ? Origin.Managed : Origin.External;
+                Version = chosen.Version;
+
+                State = InstallState.Idle;
+                return new InstallRunResult(true, exitCode, stdout, stderr, options.RequireRuntime, null);
+            }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+            {
+                // A cancelled attempt never happened: restore exactly the state it
+                // interrupted (a cancelled retry keeps its earlier Failed record)
+                // — the setter raises StateChanged for the transition out of
+                // Installing. A throwing handler must not replace the cancellation
+                // the caller is owed (same rule as RaiseOverridesStateChanged).
+                try { State = priorState; }
+                catch (Exception ex) { Log.Warn(ex, "StateChanged handler threw"); }
+                throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                // NOT the caller's token: a budget expiring (the script
+                // download's timeout) is a failed attempt, never a cancellation
+                // the caller is owed — it gets a result like any other failure.
+                Log.Error(ex, "llama binary install aborted by its time budget");
+                FailureMessage = ex.Message;
+                State = InstallState.Failed;
+                return new InstallRunResult(false, exitCode, stdout, stderr, options.RequireRuntime, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "llama binary install failed");
+                FailureMessage = ex.Message;
+                State = InstallState.Failed;
+                return new InstallRunResult(false, exitCode, stdout, stderr, options.RequireRuntime, ex.Message);
+            }
         }
-        catch (OperationCanceledException)
-        {
-            // A cancelled attempt never happened: restore exactly the state it
-            // interrupted (a cancelled retry keeps its earlier Failed record)
-            // — the setter raises StateChanged for the transition out of
-            // Installing. A throwing handler must not replace the cancellation
-            // the caller is owed (same rule as RaiseOverridesStateChanged).
-            try { State = priorState; }
-            catch (Exception ex) { Log.Warn(ex, "StateChanged handler threw"); }
-            throw;
-        }
-        catch (Exception ex)
-        {
-            Log.Error(ex, "llama binary install failed");
-            FailureMessage = ex.Message;
-            State = InstallState.Failed;
-            return false;
-        }
+        finally { _installGate.Release(); }
     }
 
     // ---- Server ----
@@ -1291,6 +1449,8 @@ public sealed class LlamaManager
     /// non-empty <paramref name="modelsDir"/> adds
     /// <c>--models-dir</c> (local models the "Open With" flow imports —
     /// see <see cref="ManagedModelsDir"/> and <see cref="LocalModelImport"/>);
+    /// <paramref name="agentModeEnabled"/> adds <c>--agent</c> (llama.cpp's
+    /// built-in agent tools and CORS proxy, enabled by default);
     /// <paramref name="customArguments"/> tokens are
     /// appended LAST so they can override the built-in flags (llama.cpp honors
     /// the last occurrence) — except the reserved bind/auth flags, which
@@ -1305,7 +1465,8 @@ public sealed class LlamaManager
         string? cacheTypeV,
         string? contextPresetPath,
         IReadOnlyList<string>? customArguments,
-        string? modelsDir = null)
+        string? modelsDir = null,
+        bool agentModeEnabled = true)
     {
         // `serve` is the unified subcommand (replaces the old llama-server).
         // Router mode hosts the webui and serves requests even with no model
@@ -1320,6 +1481,9 @@ public sealed class LlamaManager
             serverPort.ToString(),
             "--jinja",
         };
+
+        if (agentModeEnabled)
+            args.Add("--agent");
 
         // The API key is deliberately neither a process argument (argv is
         // readable by any local user via WMI) nor a file on disk — it is handed
@@ -1628,13 +1792,26 @@ public sealed class LlamaManager
             foreach (var arg in BuildServeArguments(
                          ServerPort, ListenAddress, IdleUnloadSeconds, MaxLoadedModels,
                          CacheTypeK, CacheTypeV, contextPresetPath, customArguments,
-                         ManagedModelsDir))
+                         ManagedModelsDir, AgentModeEnabled))
                 psi.ArgumentList.Add(arg);
 
             // Point the HF cache at the user-configured directory so the server
             // resolves downloaded models from the same place the app scans.
-            if (!string.IsNullOrEmpty(CacheDirectory) && Directory.Exists(CacheDirectory))
+            if (!string.IsNullOrWhiteSpace(CacheDirectory))
+            {
+                // A not-yet-created custom path would be silently ignored (the
+                // server then downloads into its default cache on C:), so
+                // create it first — best-effort, a failure only warns.
+                try { Directory.CreateDirectory(CacheDirectory); }
+                catch (Exception ex) { Log.Warn(ex, "cache directory could not be created"); }
+
+                // Both variables, never just HF_HUB_CACHE: llama.cpp's
+                // common/hf-cache.cpp resolves LLAMA_CACHE before HF_HUB_CACHE,
+                // so a machine-level LLAMA_CACHE would win over HF_HUB_CACHE
+                // alone and split the cache across two directories.
+                psi.EnvironmentVariables["LLAMA_CACHE"] = CacheDirectory;
                 psi.EnvironmentVariables["HF_HUB_CACHE"] = CacheDirectory;
+            }
 
             // Hand the server the app-generated API key (non-loopback binds) as
             // an environment variable — the same channel as HF_TOKEN below, and
@@ -1663,6 +1840,7 @@ public sealed class LlamaManager
                 ? ""
                 : " " + Common.ServeArgumentPolicy.RedactForLog(customArguments);
             Log.Info($"starting llama server: {BinaryPath} serve --host {ListenAddress} --port {ServerPort} --jinja" +
+                (AgentModeEnabled ? " --agent" : "") +
                 (ApiKey is not null ? " (LLAMA_API_KEY set)" : "") +
                 (IdleUnloadSeconds > 0 ? $" --sleep-idle-seconds {IdleUnloadSeconds}" : "") +
                 $" --models-max {Math.Max(0, MaxLoadedModels)} --models-memory-margin {ModelsMemoryMarginMb}" +
@@ -2360,6 +2538,9 @@ public sealed class LlamaManager
             // reliably report a path). Reference-swapped for readers.
             _enrolledModelPaths = enrolled.ToDictionary(
                 m => m.Name, m => m.ModelPath, StringComparer.OrdinalIgnoreCase);
+            // Delete eligibility derives from enrollment (an enrolled id is
+            // never deletable) — bump the version rows re-classify against.
+            Interlocked.Increment(ref _deleteEligibilityVersion);
 
             // Don't render preset sections for models whose files no longer exist:
             // a ctx / spec-type entry outlives its model (deleted in Explorer, a
@@ -2393,6 +2574,9 @@ public sealed class LlamaManager
                 var mergedGeneration = _overrides.Generation;
                 File.WriteAllText(ContextPresetPath, merged);
                 Interlocked.Exchange(ref _writtenOverridesGeneration, mergedGeneration);
+                // This write re-read the user's override file — a new or
+                // dropped override section flips delete eligibility too.
+                Interlocked.Increment(ref _deleteEligibilityVersion);
                 presetPath = ContextPresetPath;
             }
             catch (Exception ex)
@@ -3404,17 +3588,22 @@ public sealed class LlamaManager
     /// Downloads a model by asking the running llama server to fetch it. The
     /// server (router mode) handles the actual Hugging Face transfer; this
     /// method just <b>POST</b>s <c>{"model": "&lt;name&gt;"}</c> to
-    /// <c>/models</c> and tracks progress via the <c>/models/sse</c> stream.
+    /// <c>/models</c> and tracks progress via the <c>/models/sse</c> stream —
+    /// or, when that stream can't be opened, by polling the server's model
+    /// list.
     /// <para>Flow:
     /// <list type="number">
     /// <item>Open an SSE connection to <c>/models/sse</c> and start parsing
-    /// events.</item>
+    /// events. The open is bounded: when the stream can't be opened, the
+    /// download is still started and tracked by polling the model list
+    /// instead.</item>
     /// <item>POST the model name to <c>/models</c> — the server kicks off the
     /// download and emits <c>download_progress</c> SSE events.</item>
     /// <item>Sum the per-URL <c>done</c>/<c>total</c> bytes from each progress
     /// event and report them via <paramref name="progress"/>.</item>
     /// <item>Complete (return) when a <c>download_finished</c> or
-    /// <c>download_failed</c> event arrives for the model.</item>
+    /// <c>download_failed</c> event arrives for the model — or, in the
+    /// polling fallback, when the model list reports a terminal state.</item>
     /// </list></para>
     /// </summary>
     /// <param name="model">The model to download; <see cref="IModel.ServerModelId"/>
@@ -3446,54 +3635,54 @@ public sealed class LlamaManager
         // in the cache).
         var modelName = model.ServerModelId;
 
-        // Open the SSE stream first so we don't miss the earliest progress events.
-        // HttpCompletionOption.ResponseHeadersRead lets us read the body as it
-        // arrives rather than buffering the whole (infinite) stream.
+        // Open the SSE stream first so we don't miss the earliest progress
+        // events — through the bounded helper: the shared client runs with an
+        // infinite timeout, so a stalled response-header wait must not block
+        // the POST below forever (see SseOpenHeaderTimeout). HttpCompletion-
+        // Option.ResponseHeadersRead lets us read the body as it arrives
+        // rather than buffering the whole (infinite) stream.
         // `using` so the response (and its underlying connection / Content stream)
         // is released on EVERY exit path — the early returns from a POST failure
         // and the throw on cancellation used to skip the only Dispose() call,
         // leaking an HTTP connection per failed/canceled download.
-        using var sseResponse = await _http.GetAsync(
-            "/models/sse",
-            HttpCompletionOption.ResponseHeadersRead,
-            cancel);
-        sseResponse.EnsureSuccessStatusCode();
+        using var sseResponse = await TryOpenSseAsync(cancel);
 
-        // Read the SSE stream on a background task; it feeds events into a
-        // channel we consume below. This decouples line-by-line parsing from
-        // the POST + completion logic.
-        var stream = await sseResponse.Content.ReadAsStreamAsync(cancel);
-        var reader = new StreamReader(stream);
+        // The SSE reader — or null when the stream could not be opened. The
+        // download is still started (below) and then tracked by polling the
+        // server's model list instead.
+        StreamReader? reader = null;
+        if (sseResponse is not null)
+        {
+            // Read the SSE stream on a background task; it feeds events into a
+            // channel we consume below. This decouples line-by-line parsing from
+            // the POST + completion logic.
+            var stream = await sseResponse.Content.ReadAsStreamAsync(cancel);
+            reader = new StreamReader(stream);
+        }
+        else
+        {
+            Log.Warn($"SSE progress stream unavailable for {modelName}; download falls back to model-list polling");
+        }
 
         using var sseCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
 
         // POST the model name to /models — the server starts the download.
+        // The bounded POST reports every non-cancel failure itself (including
+        // its own deadline — see TryPostDownloadAsync); only genuine caller
+        // cancellation throws out of it.
         var payload = BuildModelRequestBody(modelName);
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-        try
+        if (!await TryPostDownloadAsync(_http, modelName, content, DownloadPostTimeout, progress, cancel))
         {
-            using var budget = WithTimeout(TimeSpan.FromSeconds(30), cancel);
-            using var postResp = await _http.PostAsync("/models", content, budget.Token);
-            if (!postResp.IsSuccessStatusCode)
-            {
-                var body = await postResp.Content.ReadAsStringAsync(cancel);
-                await sseCts.CancelAsync();
-                progress?.Report(new ModelDownloadProgress(
-                    modelName, 0, 0, Done: false, Failed: true,
-                    Message: $"Server rejected the request ({(int)postResp.StatusCode}): {body}",
-                    HttpStatus: (int)postResp.StatusCode));
-                return false;
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            Log.Error(ex, "download POST threw");
             await sseCts.CancelAsync();
-            progress?.Report(new ModelDownloadProgress(
-                modelName, 0, 0, Done: false, Failed: true, Message: ex.Message,
-                ExceptionType: ex.GetType().Name));
             return false;
         }
+
+        // Without an SSE stream the download is running but unwatched: track
+        // it by polling the server's model list until it reaches a terminal
+        // state.
+        if (reader is null)
+            return await PollDownloadToCompletionAsync(modelName, progress, cancel);
 
         // Consume SSE events until the download finishes or fails for our model.
         // ParseSseStreamAsync is an async iterator that yields events as they
@@ -3580,6 +3769,317 @@ public sealed class LlamaManager
             Log.Warn($"SSE stream ended before a terminal download event for {modelName}");
 
         return success;
+    }
+
+    // Per-call time budget for the download-start POST (the shared client runs
+    // with an infinite timeout — see WithTimeout).
+    private static readonly TimeSpan DownloadPostTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Sends the bounded <c>POST /models</c> that starts a download and maps
+    /// every outcome onto the caller's progress/result channels: a rejection
+    /// reports its HTTP status and body, a fault its message/type, and an
+    /// expired <paramref name="budget"/> an explicit failure naming the
+    /// timeout. Internal for deterministic transport-timeout regression tests.
+    ///
+    /// <para>An expired budget is an internal deadline, NOT a user cancel: it
+    /// must never surface as <see cref="OperationCanceledException"/>, or
+    /// callers cannot tell a slow server from the user pressing Cancel. Only
+    /// genuine caller cancellation (the token requested) still throws.</para>
+    /// </summary>
+    /// <returns><c>true</c> when the server accepted the request (2xx);
+    /// <c>false</c> after the failure was reported through
+    /// <paramref name="progress"/>.</returns>
+    internal static async Task<bool> TryPostDownloadAsync(
+        HttpClient http,
+        string modelName,
+        HttpContent content,
+        TimeSpan budget,
+        IProgress<ModelDownloadProgress>? progress,
+        CancellationToken cancel)
+    {
+        try
+        {
+            using var timeout = WithTimeout(budget, cancel);
+            using var resp = await http.PostAsync("/models", content, timeout.Token);
+            if (resp.IsSuccessStatusCode) return true;
+
+            var body = await resp.Content.ReadAsStringAsync(cancel);
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: true,
+                Message: $"Server rejected the request ({(int)resp.StatusCode}): {body}",
+                HttpStatus: (int)resp.StatusCode));
+            return false;
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            // The POST budget expired with the caller's token still live —
+            // an explicit failure naming the timeout, never an escaped OCE
+            // that reads as "the user canceled".
+            Log.Warn($"download POST for {modelName} timed out after {budget.TotalSeconds:0.#}s");
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: true,
+                Message: $"Timed out after {budget.TotalSeconds:0.#}s waiting for the server to accept the download"));
+            return false;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Error(ex, "download POST threw");
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: true, Message: ex.Message,
+                ExceptionType: ex.GetType().Name));
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Poll-based completion tracking for a download whose <c>/models/sse</c>
+    /// stream could not be opened: the POST has already started the download,
+    /// so poll the server's model list (<c>GET /models</c>) about once a second
+    /// until it reports a terminal state — see
+    /// <see cref="ClassifyDownloadPollStep"/>. Each fetch goes through
+    /// <see cref="FetchModelsForPollAsync(CancellationToken)"/>, which keeps a failed fetch
+    /// distinct from an authoritative empty list: a transient error during an
+    /// accepted download backs off (bounded by
+    /// <see cref="DownloadPollMaxFetchFailures"/>) instead of being read as
+    /// "the model is gone". This is only the SSE path's degradation; when the
+    /// stream opens, its event-driven completion semantics are unchanged.
+    /// Cancellation mirrors the SSE path: the server-side download is stopped
+    /// via <see cref="CancelServerDownloadAsync"/>, <c>Cancelled</c> is
+    /// reported, and the cancellation propagates to the caller.
+    /// </summary>
+    private async Task<bool> PollDownloadToCompletionAsync(
+        string modelName,
+        IProgress<ModelDownloadProgress>? progress,
+        CancellationToken cancel)
+    {
+        var everListed = false;
+        var consecutiveFetchFailures = 0;
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            while (true)
+            {
+                cancel.ThrowIfCancellationRequested();
+                var fetch = await FetchModelsForPollAsync(cancel);
+                if (fetch.Ok) consecutiveFetchFailures = 0;
+                else consecutiveFetchFailures++;
+
+                var entry =
+                    fetch.Models.FirstOrDefault(m => string.Equals(m.Id, modelName, StringComparison.OrdinalIgnoreCase))
+                    ?? fetch.Models.FirstOrDefault(m => SameDownloadModel(m.Id, modelName));
+                if (entry is not null) everListed = true;
+
+                switch (ClassifyDownloadPollStep(
+                    fetch.Ok, entry, everListed, consecutiveFetchFailures,
+                    stopwatch.Elapsed, out var failureMessage))
+                {
+                    case DownloadPollStep.Succeeded:
+                        progress?.Report(new ModelDownloadProgress(
+                            modelName, 0, 0, Done: true, Failed: false, Message: "Download complete"));
+                        return true;
+
+                    case DownloadPollStep.Failed:
+                        progress?.Report(new ModelDownloadProgress(
+                            modelName, 0, 0, Done: false, Failed: true,
+                            Message: failureMessage));
+                        return false;
+
+                    case DownloadPollStep.KeepWaiting:
+                        // A successful fetch retries in 1s; a failed fetch
+                        // retries in 1s the first time and backs off to 2s on
+                        // the second consecutive failure (the third terminates).
+                        var delaySeconds = fetch.Ok || consecutiveFetchFailures <= 1 ? 1 : 2;
+                        await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancel);
+                        break;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            // User canceled — ask the server to stop the download, exactly as
+            // the SSE-event path does.
+            await CancelServerDownloadAsync(modelName);
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: false, Message: "Cancelled"));
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Terminal-state classification for one <c>GET /models</c> observation
+    /// during the poll-based download tracking (the SSE-less fallback of
+    /// <see cref="DownloadModelAsync"/>). Pure — unit-testable without a
+    /// server.
+    /// </summary>
+    /// <param name="entry">The poll's entry for the download (matched via
+    /// <see cref="SameDownloadModel"/>), or <c>null</c> when the model list
+    /// does not list it.</param>
+    /// <param name="success">On a terminal classification
+    /// (returns <c>true</c>): whether the download completed successfully.
+    /// Meaningless while the download is still in flight.</param>
+    /// <returns><c>true</c> when the poll observed a terminal state — the
+    /// entry listed and no longer downloading (success unless incomplete or
+    /// failed), listed <c>incomplete</c>/<c>failed</c> (failure), or absent:
+    /// the download never appears in the server's model list (failure).
+    /// <c>false</c> while it is listed as still downloading — keep polling.</returns>
+    internal static bool TryClassifyDownloadPoll(ServerModel? entry, out bool success)
+    {
+        if (entry is null)
+        {
+            success = false; // never listed — nothing to wait for
+            return true;
+        }
+        if (entry.IsDownloading)
+        {
+            success = false;
+            return false; // still in flight
+        }
+        success = !(entry.IsIncomplete || entry.IsFailed);
+        return true;
+    }
+
+    /// <summary>
+    /// The poll's verdict for one model-list observation during the SSE-less
+    /// download tracking (see <see cref="PollDownloadToCompletionAsync"/>):
+    /// keep waiting, or a terminal success/failure.
+    /// </summary>
+    internal enum DownloadPollStep { KeepWaiting, Succeeded, Failed }
+
+    /// <summary>
+    /// One poll fetch result: <c>Ok</c> keeps a failed fetch distinct from an
+    /// authoritative (possibly empty) model list — the distinction
+    /// <see cref="FetchModelsAsync"/> deliberately folds away and the reason
+    /// the poll must not use it.
+    /// </summary>
+    internal readonly record struct ModelPollFetch(bool Ok, IReadOnlyList<ServerModel> Models);
+
+    /// <summary>Consecutive failed model-list fetches the poll tolerates before
+    /// concluding the server is lost.</summary>
+    internal const int DownloadPollMaxFetchFailures = 3;
+
+    /// <summary>How long the poll waits for the download to appear in the
+    /// server's model list before concluding it never will.</summary>
+    internal static readonly TimeSpan DownloadPollNeverListedWindow = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// Poll-local <c>GET /models</c> fetch for the download poll: unlike
+    /// <see cref="FetchModelsAsync"/> it never folds a failed fetch into an
+    /// empty list — <c>Ok = false</c> covers non-success status, transport
+    /// errors and unparseable bodies — so one transient 503/timeout cannot
+    /// end an accepted download. It also skips the request entirely when the
+    /// server is not <see cref="ServerState.Running"/> (a failed fetch, not an
+    /// empty answer) and performs none of the reload/preset machinery.
+    ///
+    /// <para>Caller cancellation propagates as
+    /// <see cref="OperationCanceledException"/>; the per-call 10s budget (same
+    /// pattern as <see cref="FetchModelsAsync"/>) expiring with the caller
+    /// token still live is a failed fetch, never an escaped cancellation.</para>
+    /// </summary>
+    internal Task<ModelPollFetch> FetchModelsForPollAsync(CancellationToken cancel)
+        => FetchModelsForPollAsync(TimeSpan.FromSeconds(10), cancel);
+
+    /// <summary>
+    /// <see cref="FetchModelsForPollAsync(CancellationToken)"/> with an
+    /// explicit per-call budget instead of the fixed 10s, so tests can drive
+    /// the expired-budget path without waiting it out.
+    /// </summary>
+    internal async Task<ModelPollFetch> FetchModelsForPollAsync(TimeSpan budget, CancellationToken cancel)
+    {
+        if (ServerStatus != ServerState.Running)
+            return new ModelPollFetch(false, []);
+
+        try
+        {
+            using var timeout = WithTimeout(budget, cancel);
+            using var resp = await _http.GetAsync("/models", timeout.Token);
+            if (resp.StatusCode != HttpStatusCode.OK)
+            {
+                // Only an authoritative 200 counts: a 202/206 (or any other
+                // 2xx) with a parseable body is not a complete model list and
+                // must not end a previously listed download.
+                Log.Warn($"download-poll model fetch failed: HTTP {(int)resp.StatusCode}");
+                return new ModelPollFetch(false, []);
+            }
+            await using var stream = await resp.Content.ReadAsStreamAsync(cancel);
+            var models = await ParseModelsAsync(stream, cancel);
+            return new ModelPollFetch(models is not null, models ?? []);
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            throw; // caller cancellation stays authoritative
+        }
+        catch (Exception ex)
+        {
+            // Transport error, non-OK status, expired budget, or a read
+            // failure — one failed observation, not the end of the download.
+            Log.Warn($"download-poll model fetch failed: {ex.Message}");
+            return new ModelPollFetch(false, []);
+        }
+    }
+
+    /// <summary>
+    /// Pure classification of one poll observation (see
+    /// <see cref="PollDownloadToCompletionAsync"/>): combines the fetch outcome
+    /// with the model-list entry so transient fetch failures keep the download
+    /// alive while genuine terminal states end it. Terminal failure messages
+    /// match the classifier's predecessors verbatim.
+    /// </summary>
+    /// <param name="fetchSucceeded">Whether this observation's
+    /// <see cref="FetchModelsForPollAsync(CancellationToken)"/> got a valid answer.</param>
+    /// <param name="entry">The poll's entry for the download (matched via
+    /// <see cref="SameDownloadModel"/>), or <c>null</c> when not listed.</param>
+    /// <param name="everListed">Whether any earlier observation listed it.</param>
+    /// <param name="consecutiveFetchFailures">Consecutive failed fetches,
+    /// including this one.</param>
+    /// <param name="elapsed">Time since polling began.</param>
+    /// <param name="failureMessage">On <see cref="DownloadPollStep.Failed"/>:
+    /// the message to report; otherwise <c>null</c>.</param>
+    internal static DownloadPollStep ClassifyDownloadPollStep(
+        bool fetchSucceeded, ServerModel? entry, bool everListed,
+        int consecutiveFetchFailures, TimeSpan elapsed, out string? failureMessage)
+    {
+        if (!fetchSucceeded)
+        {
+            if (consecutiveFetchFailures >= DownloadPollMaxFetchFailures)
+            {
+                failureMessage = "Lost contact with the server while tracking the download";
+                return DownloadPollStep.Failed;
+            }
+            failureMessage = null;
+            return DownloadPollStep.KeepWaiting;
+        }
+
+        if (entry is null)
+        {
+            if (everListed)
+            {
+                failureMessage = "The model left the server's model list before the download completed";
+                return DownloadPollStep.Failed;
+            }
+            if (elapsed >= DownloadPollNeverListedWindow)
+            {
+                failureMessage = "The download never appeared in the server's model list";
+                return DownloadPollStep.Failed;
+            }
+            failureMessage = null;
+            return DownloadPollStep.KeepWaiting;
+        }
+
+        if (!TryClassifyDownloadPoll(entry, out var success))
+        {
+            failureMessage = null;
+            return DownloadPollStep.KeepWaiting;
+        }
+        if (success)
+        {
+            failureMessage = null;
+            return DownloadPollStep.Succeeded;
+        }
+        failureMessage = entry.IsIncomplete
+            ? "The server reports the download as incomplete (partial files are kept — retry to resume)"
+            : "The server reports the download as failed";
+        return DownloadPollStep.Failed;
     }
 
     /// <summary>
@@ -3875,6 +4375,15 @@ public sealed class LlamaManager
             
             return resp.IsSuccessStatusCode;
         }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            // The 30s per-call budget expired while the caller's token stayed
+            // live: an internal deadline, surfaced as this request's failure —
+            // never as an OperationCanceledException a caller would read as
+            // "the user canceled".
+            Log.Warn($"model unload request timed out for {model.ServerModelId}");
+            return false;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Error(ex, "model unload request threw");
@@ -3911,15 +4420,71 @@ public sealed class LlamaManager
             using var resp = await _http.DeleteAsync(url, budget.Token);
             if (!resp.IsSuccessStatusCode)
             {
-                Log.Warn($"server rejected model delete ({(int)resp.StatusCode})");
+                // Best-effort: the refusal body names the reason (e.g. "not
+                // removable (not from cache)") — carry it into the log.
+                string? body = null;
+                try { body = await resp.Content.ReadAsStringAsync(budget.Token); }
+                catch { /* the status code alone still identifies the refusal */ }
+                Log.Warn(string.IsNullOrWhiteSpace(body)
+                    ? $"server rejected model delete ({(int)resp.StatusCode})"
+                    : $"server rejected model delete ({(int)resp.StatusCode}): {body.Trim()}");
             }
             return resp.IsSuccessStatusCode;
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            // The 30s per-call budget expired while the caller's token stayed
+            // live: an internal deadline, surfaced as this request's failure —
+            // never as an OperationCanceledException a caller would read as
+            // "the user canceled".
+            Log.Warn($"model delete request timed out for {model.ServerModelId}");
+            return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Error(ex, "model delete request threw");
             return false;
         }
+    }
+
+    /// <summary>
+    /// <see cref="DeleteModelAsync(IModel, CancellationToken)"/> bound to the
+    /// server identity the delete flow verified against: the
+    /// <see cref="ServerIdentityRevision"/> the verification captured. A
+    /// stop, crash or replacement racing the verification advances the
+    /// epoch, and the DELETE would otherwise land against a server that
+    /// never confirmed the model as its own removable entry. A zero revision
+    /// skips the binding (callers that verify nothing). Returns
+    /// <c>false</c> without touching the server when the identity moved.
+    /// </summary>
+    public Task<bool> DeleteModelAsync(
+        IModel model, long expectedIdentityRevision, CancellationToken cancel = default)
+    {
+        // The dispatch is bound to the identity that answered the
+        // verification: the revision must still be the live one AND the
+        // server still the app-managed one the verification confirmed — a
+        // stop, crash or replacement in between means this DELETE would land
+        // against a server that never confirmed the model as its own
+        // removable entry.
+        if (expectedIdentityRevision != 0 &&
+            (ServerIdentityRevision != expectedIdentityRevision || !IsAppManagedServerRunning()))
+        {
+            Log.Warn("server identity changed before delete");
+            return Task.FromResult(false);
+        }
+        return DeleteModelAsync(model, cancel);
+    }
+
+    /// <summary>
+    /// The server-identity epoch: advanced on every stop, adoption and
+    /// retirement of the managed server. A delete flow captures it when its
+    /// verification succeeds and binds the DELETE to it (see
+    /// <see cref="DeleteModelAsync(IModel, long, CancellationToken)"/>), so a
+    /// server swapped under the flow cannot be DELETEd against.
+    /// </summary>
+    public long ServerIdentityRevision
+    {
+        get { lock (_tailGate) return _serverIdentityRevision; }
     }
 
     /// <summary>
@@ -3984,6 +4549,22 @@ public sealed class LlamaManager
     /// </summary>
     public async Task<IReadOnlyList<ServerModel>> GetModelsAsync(CancellationToken cancel = default)
         => await FetchModelsAsync(reload: false, cancel) ?? [];
+
+    /// <summary>
+    /// <see cref="GetModelsAsync"/> with the failure-vs-empty distinction kept
+    /// visible: <c>null</c> means no fresh answer exists — the server isn't
+    /// running, the request failed, or the body was unparseable — and nothing
+    /// may be concluded from it; a list, possibly empty, is a valid answer
+    /// from a living server. Callers whose next step must not run on a failed
+    /// discovery (the delete flow's restart gate) use this instead of the
+    /// empty-list-on-anything contract.
+    /// </summary>
+    public async Task<IReadOnlyList<ServerModel>?> TryGetModelsAsync(CancellationToken cancel = default)
+    {
+        if (ServerStatus != ServerState.Running)
+            return null;
+        return await FetchModelsAsync(reload: false, cancel);
+    }
 
     /// <summary>
     /// <see cref="GetModelsAsync"/>, but first tells the router to rescan its
@@ -4163,14 +4744,29 @@ public sealed class LlamaManager
     /// populated, so this resolves locally, in order: the enrolled-folder scan
     /// map (that scan already walked the trees — and covers stem ids and
     /// shards the cache layouts don't), the cache/managed flat layouts
-    /// <see cref="ModelFileLocator"/> probes, and the managed models dir's
-    /// direct <c>{id}.gguf</c> (Open-With imports). Null when nothing on disk
-    /// matches — the row then simply hides its reveal button.
+    /// <see cref="ModelFileLocator"/> probes — the configured
+    /// <see cref="CacheDirectory"/> first, then the machine's default roots —
+    /// and the managed models dir's direct <c>{id}.gguf</c> (Open-With
+    /// imports). Null when nothing on disk matches — the row then simply
+    /// hides its reveal button.
     /// </summary>
     public string? FindModelFilePath(string serverModelId)
-        => FindModelFilePath(
-            serverModelId, _enrolledModelPaths,
-            ModelFileLocator.DefaultCacheRoots(), ManagedModelsDir);
+    {
+        // The configured cache directory is the authority for where downloads
+        // land: probe it before the machine's default roots, deduplicated
+        // case-insensitively (a custom cache often is one of the defaults).
+        var roots = new List<string>();
+        void Add(string? root)
+        {
+            if (!string.IsNullOrWhiteSpace(root) &&
+                !roots.Contains(root, StringComparer.OrdinalIgnoreCase))
+                roots.Add(root);
+        }
+        Add(CacheDirectory);
+        foreach (var root in ModelFileLocator.DefaultCacheRoots()) Add(root);
+
+        return FindModelFilePath(serverModelId, _enrolledModelPaths, roots, ManagedModelsDir);
+    }
 
     /// <summary>
     /// <see cref="FindModelFilePath(string)"/> with its sources injectable —
@@ -4223,6 +4819,241 @@ public sealed class LlamaManager
     }
 
     /// <summary>
+    /// Decides how (or whether) a server-listed model can be deleted. Pure —
+    /// the row's server truth plus local facts about where its file lives,
+    /// injectable for tests. Order matters: the ownership vetoes first (an
+    /// enrolled file or a user override section is the user's, whatever the
+    /// server's <c>can_remove</c> says), then the server's own verdict, then
+    /// the file's home — given by the server-reported <c>source</c> — picks
+    /// the deletion path.
+    /// </summary>
+    /// <param name="canRemove">The server's <c>can_remove</c> verdict.</param>
+    /// <param name="source">The server-reported source (<c>cache</c>,
+    /// <c>preset</c>, <c>models_dir</c>, …).</param>
+    /// <param name="resolvedPath">The model's on-disk file, when resolvable.</param>
+    /// <param name="isEnrolled">Whether the id comes from an enrolled folder.</param>
+    /// <param name="hasUserOverrideSection">Whether the user wrote an override
+    /// section for this id.</param>
+    /// <param name="cacheRoots">The cache roots a downloaded model may live under.</param>
+    /// <param name="managedDir">The app-owned managed models dir.</param>
+    /// <param name="appManagedServer">Whether the server the delete would run
+    /// against is the app's own — the prune-and-restart flow restarts it, and
+    /// the app never restarts a server it did not launch; and only an
+    /// app-launched server's models-dir entries are the app's to remove
+    /// directly.</param>
+    internal static ModelDeleteKind ClassifyModelDelete(
+        bool canRemove,
+        string? source,
+        string? resolvedPath,
+        bool isEnrolled,
+        bool hasUserOverrideSection,
+        IReadOnlyList<string> cacheRoots,
+        string managedDir,
+        bool appManagedServer)
+    {
+        // Ownership vetoes first: an enrolled file or a user override section
+        // is the user's — never deleted, even where the server would allow it.
+        if (isEnrolled || hasUserOverrideSection) return ModelDeleteKind.NotDeletable;
+
+        // The server's own verdict: DELETE /models removes exactly the models
+        // it reports as cache-sourced. (can_remove with a non-cache source is
+        // a spawned preset entry — its file is not the router's to delete.)
+        if (canRemove && (string.IsNullOrEmpty(source) ||
+            string.Equals(source, "cache", StringComparison.OrdinalIgnoreCase)))
+            return ModelDeleteKind.ServerCache;
+
+        if (string.IsNullOrWhiteSpace(resolvedPath)) return ModelDeleteKind.NotDeletable;
+
+        // A models-dir import goes as a direct file delete — but only against
+        // a server the app itself launched and only when the file really sits
+        // in the app-owned managed dir: an adopted server's models-dir entries
+        // are its own, whatever file the row happens to resolve to. Strict
+        // ownership (see IsOwnedManagedEntry): the managed root itself and
+        // anything reached through a junction are never the app's entries.
+        if (string.Equals(source, "models_dir", StringComparison.OrdinalIgnoreCase))
+            return appManagedServer && IsOwnedManagedEntry(managedDir, resolvedPath)
+                ? ModelDeleteKind.ManagedLocal
+                : ModelDeleteKind.NotDeletable;
+
+        // A preset-masked cache entry (the merge relabeled a cached model):
+        // deletable through the prune-and-restart flow only when the app owns
+        // the server (that flow restarts it) and the file sits in a cache root
+        // the app manages.
+        if (string.Equals(source, "preset", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!appManagedServer) return ModelDeleteKind.NotDeletable;
+            return cacheRoots.Any(r => !string.IsNullOrWhiteSpace(r) &&
+                    ModelFileLocator.IsUnder(r, resolvedPath))
+                ? ModelDeleteKind.CacheWithPreset
+                : ModelDeleteKind.NotDeletable;
+        }
+
+        return ModelDeleteKind.NotDeletable;
+    }
+
+    /// <summary>
+    /// Classifies a server-listed model for the rows' delete affordance. The
+    /// router reports <c>can_remove</c> only for cache-sourced models, but the
+    /// models-preset merge overwrites a cached model's source to
+    /// <c>preset</c> — so a model the router refuses to delete may still be a
+    /// cache file this app owns and can delete through the prune-and-restart
+    /// flow. Enrolled files and models with a user override section are never
+    /// deleted.
+    /// </summary>
+    public ModelDeleteKind GetModelDeleteKind(ServerModel sm)
+        => GetModelDeleteKind(sm.Id, sm.CanRemove, sm.Source, sm.Path);
+
+    /// <summary>
+    /// <see cref="GetModelDeleteKind(ServerModel)"/> with the row's server
+    /// facts passed in — the delete flow re-classifies from the row's own
+    /// <c>can_remove</c>/<c>source</c>, whose flags may have moved under the
+    /// live row since it was built.
+    /// </summary>
+    public ModelDeleteKind GetModelDeleteKind(
+        string serverModelId, bool canRemove, string? source, string? reportedPath)
+    {
+        if (string.IsNullOrWhiteSpace(serverModelId)) return ModelDeleteKind.NotDeletable;
+
+        var isEnrolled = _enrolledModelPaths.ContainsKey(serverModelId);
+        var hasUserOverride = _overrides.HasActiveSection(serverModelId);
+        // A model we must not touch resolves to no path at all — the
+        // classification then lands on NotDeletable whatever the roots say.
+        var path = (isEnrolled || hasUserOverride) ? null : (reportedPath ?? FindModelFilePath(serverModelId));
+
+        var roots = new List<string>();
+        if (!string.IsNullOrWhiteSpace(CacheDirectory)) roots.Add(CacheDirectory);
+        roots.AddRange(ModelFileLocator.DefaultCacheRoots());
+        var appManagedServer = IsAppManagedServerRunning();
+        var kind = ClassifyModelDelete(canRemove, source, path, isEnrolled, hasUserOverride,
+            roots, ManagedModelsDir, appManagedServer);
+        // The classification must agree with what the managed delete would
+        // actually act on (see IsOwnedManagedModelPath): a models-dir report
+        // naming no owned entry of this id's import unit — the {id} directory
+        // itself, a stale path whose entry is gone while a sibling replacement
+        // remains, an arbitrary existing file — is refused by
+        // DeleteManagedModelFile, so the row must not offer a doomed Delete.
+        if (kind == ModelDeleteKind.ManagedLocal &&
+            !IsOwnedManagedModelPath(ManagedModelsDir, serverModelId, path!))
+            kind = ModelDeleteKind.NotDeletable;
+        // The pathless ghost's route: an import fixture whose files are no
+        // real GGUF resolves to nothing (see FindModelFilePath) and so misses
+        // the models-dir rule above entirely — yet its id-shaped artifact IS
+        // the row's source, and removing it is the only way the row stops
+        // coming back on every rescan. An id the ownership vetoes above made
+        // pathless (enrolled / user override) keeps its veto here.
+        if (kind == ModelDeleteKind.NotDeletable && string.IsNullOrWhiteSpace(path) &&
+            !isEnrolled && !hasUserOverride &&
+            string.Equals(source, "models_dir", StringComparison.OrdinalIgnoreCase) &&
+            appManagedServer && HasManagedModelArtifact(serverModelId, ManagedModelsDir))
+            kind = ModelDeleteKind.ManagedLocal;
+        // The CacheWithPreset flow restarts the server to rebuild the router's
+        // source map — a restart would unload every other loaded model and
+        // orphan their downloads. While anything else is busy the row is
+        // simply not deletable; it turns deletable again on a later sync.
+        return kind == ModelDeleteKind.CacheWithPreset && IsServerBusyForDelete(serverModelId)
+            ? ModelDeleteKind.NotDeletable
+            : kind;
+    }
+
+    /// <summary>
+    /// Whether the server currently has work the delete flows must not
+    /// disturb: any model other than <paramref name="serverModelId"/> is
+    /// loaded, loading or downloading in the latest snapshot. This is the
+    /// gate on the <see cref="ModelDeleteKind.CacheWithPreset"/>
+    /// prune-and-restart flow — its restart would unload the unrelated model
+    /// and orphan its download.
+    /// </summary>
+    public bool IsServerBusyForDelete(string serverModelId) =>
+        LastModelsSnapshot.Any(m =>
+            !string.Equals(m.Id, serverModelId, StringComparison.OrdinalIgnoreCase) &&
+            (m.IsLoaded || m.IsLoading || m.IsDownloading));
+
+    /// <summary>
+    /// The verdict <see cref="IsModelRemovableAsync"/> returns, with the
+    /// server identity the verdict was observed under: the
+    /// <see cref="ServerIdentityRevision"/> captured before the verification's
+    /// first request. The delete dispatch binds to that revision (see
+    /// <see cref="DeleteModelAsync(IModel, long, CancellationToken)"/>), so
+    /// the DELETE is only ever sent to the server that answered the
+    /// verification.
+    /// </summary>
+    public sealed record ModelRemovalCheck(bool Removable, long IdentityRevision);
+
+    /// <summary>
+    /// Re-verifies, against a fresh <c>GET /models</c>, that the router still
+    /// reports <paramref name="serverModelId"/> as its own removable cache
+    /// entry — the ownership/identity check a delete flow runs right before
+    /// it sends <c>DELETE /models</c>. A restart in between can have adopted a
+    /// replacement server (or any <c>/health</c> responder) whose verdict on
+    /// the model differs from the one the flow planned against, so the
+    /// restart's success alone proves nothing: only an entry the current
+    /// app-managed server lists with <c>can_remove=true</c> — and only while
+    /// it is idle: a loaded, loading or downloading model is never deleted
+    /// under its driver's feet — may be DELETEd.
+    /// </summary>
+    public async Task<ModelRemovalCheck> IsModelRemovableAsync(string serverModelId, CancellationToken cancel = default)
+    {
+        // The identity is captured BEFORE the first request and carried with
+        // the verdict: the DELETE dispatch binds to exactly the server whose
+        // answers this verification read (see ModelRemovalCheck), so a
+        // replacement arriving mid-verification can never lend its revision
+        // to an old response.
+        var revision = ServerIdentityRevision;
+
+        // One GET is not enough right after a restart: the router may not
+        // have discovered its models yet (the startup path itself retries an
+        // empty /models), and "not listed yet" must never be mistaken for
+        // "not removable". Poll for up to 5s under a TOTAL deadline — not a
+        // per-request budget — so slow or failing requests cannot stretch the
+        // verification past the limit the flow advertises. A failed fetch is
+        // no answer at all (TryGetModelsAsync folds it to null): it neither
+        // concludes "removable" nor "not removable" — only a fresh successful
+        // list that still reports the target does.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        for (;;)
+        {
+            var models = await TryGetModelsAsync(deadline.Token);
+            if (models is not null)
+            {
+                var found = models.FirstOrDefault(m =>
+                    string.Equals(m.Id, serverModelId, StringComparison.OrdinalIgnoreCase));
+                if (found is not null)
+                    return new ModelRemovalCheck(
+                        found is { CanRemove: true } &&
+                        !found.IsLoaded && !found.IsLoading && !found.IsDownloading &&
+                        IsAppManagedServerRunning() &&
+                        ServerIdentityRevision == revision,
+                        revision);
+            }
+            if (deadline.IsCancellationRequested) return new(false, revision);
+            try { await Task.Delay(500, deadline.Token); }
+            catch (OperationCanceledException) { return new(false, revision); }
+        }
+    }
+
+    /// <summary>
+    /// Whether the server the delete would run against is the app's own: the
+    /// prune-and-restart flow (see <see cref="ModelDeleteKind.CacheWithPreset"/>)
+    /// restarts it to rebuild the router's source map — only ever done to a
+    /// server the app launched (an external server's launch flags are the
+    /// user's own).
+    /// </summary>
+    public bool IsAppManagedServerRunning() =>
+        IdentityProcessAlive(out _) == true || ReadLiveManagedPid(PidFilePath) is not null;
+
+    /// <summary>
+    /// Bumped whenever the local facts delete eligibility derives from move —
+    /// a model folder enrolls or un-enrolls, or a user override section is
+    /// added or dropped. Rows cache their classification and re-classify
+    /// against this version (the row's SyncServerDeleteState).
+    /// </summary>
+    private long _deleteEligibilityVersion;
+
+    /// <summary>See <see cref="_deleteEligibilityVersion"/>.</summary>
+    public long DeleteEligibilityVersion => Interlocked.Read(ref _deleteEligibilityVersion);
+
+    /// <summary>
     /// Removes a leftover artifact from the app-owned managed models dir:
     /// the zombie behind rows the server lists but that can never load — a
     /// directory-import fixture whose <c>{id}/model.gguf</c> files are not
@@ -4243,19 +5074,25 @@ public sealed class LlamaManager
     internal static bool RemoveManagedModelArtifact(string serverModelId, string managedDir)
     {
         // The id names an entry INSIDE the managed dir — never trust it into
-        // a path: no separators, no traversal, no wildcards/quotes/control.
-        if (string.IsNullOrWhiteSpace(serverModelId) ||
-            serverModelId is "." or ".." ||
-            serverModelId.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) >= 0 ||
-            serverModelId.Any(char.IsControl))
+        // a path (see IsSafeManagedEntryName: no separators, no traversal, no
+        // wildcards/quotes/control).
+        if (!IsSafeManagedEntryName(serverModelId))
             return false;
 
-        var folder = Path.Combine(managedDir, serverModelId);
+        // File-first, matching FindModelFilePath's pick: when both a direct
+        // {id}.gguf and an {id}/ directory exist, the resolver names the file
+        // — the cleanup must remove what the row resolves to.
         var direct = Path.Combine(managedDir, serverModelId + ".gguf");
-        var target = Directory.Exists(folder) ? folder
-            : File.Exists(direct) ? direct
+        var folder = Path.Combine(managedDir, serverModelId);
+        var target = File.Exists(direct) ? direct
+            : Directory.Exists(folder) ? folder
             : null;
-        if (target is null || !ModelFileLocator.IsUnder(managedDir, target))
+        // Ownership gate: strictly beneath the managed dir and reached
+        // without crossing a reparse point (see IsOwnedManagedEntry) — a
+        // junctioned managed root (or a junctioned {id} directory with user
+        // files but no valid GGUF) would make the recursive delete remove
+        // files this cleanup does not own.
+        if (target is null || !IsOwnedManagedEntry(managedDir, target))
             return false;
 
         // Real GGUF content means it is a model, not an artifact — never
@@ -4276,6 +5113,276 @@ public sealed class LlamaManager
         catch (Exception ex)
         {
             Log.Warn(ex, "could not remove leftover model artifact: " + target);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="serverModelId"/> still has a leftover artifact
+    /// in the app-owned managed models dir — exactly the entry
+    /// <see cref="RemoveManagedModelArtifact(string)"/> would remove: the
+    /// id-shaped file or directory exists and holds no real GGUF content (an
+    /// import fixture or <c>.gguf</c>-named stub). Such a fixture resolves to
+    /// no file at all (see <see cref="FindModelFilePath(string)"/>), so the
+    /// artifact itself is the only proof the listed row is the app's to
+    /// remove — the classification probe behind the pathless ghost row.
+    /// </summary>
+    internal static bool HasManagedModelArtifact(string serverModelId, string managedDir)
+    {
+        // Same gates as RemoveManagedModelArtifact: a true here must leave the
+        // artifact removable by it afterwards.
+        if (!IsSafeManagedEntryName(serverModelId))
+            return false;
+
+        // File-first, matching FindModelFilePath's pick: when both a direct
+        // {id}.gguf and an {id}/ directory exist, the resolver names the file.
+        var direct = Path.Combine(managedDir, serverModelId + ".gguf");
+        var folder = Path.Combine(managedDir, serverModelId);
+        var target = File.Exists(direct) ? direct
+            : Directory.Exists(folder) ? folder
+            : null;
+        if (target is null || !IsOwnedManagedEntry(managedDir, target))
+            return false;
+
+        IEnumerable<string> ggufs = Directory.Exists(target)
+            ? Directory.EnumerateFiles(target, "*.gguf", SearchOption.AllDirectories)
+            : [target];
+        return !ggufs.Any(Common.GgufFile.HasGgufMagic);
+    }
+
+    /// <summary>
+    /// True when <paramref name="id"/> is safe to use as an entry name inside
+    /// the managed models dir: non-blank, no traversal ("." / ".."), no path
+    /// separators or Windows-reserved punctuation, no control characters.
+    /// </summary>
+    internal static bool IsSafeManagedEntryName(string? id) =>
+        !string.IsNullOrWhiteSpace(id) &&
+        id is not "." and not ".." &&
+        id.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) < 0 &&
+        !id.Any(char.IsControl);
+
+    /// <summary>
+    /// True when <paramref name="resolvedPath"/> names a strictly-owned
+    /// entry of the app-owned managed models dir: strictly beneath it (the
+    /// managed dir itself is never an entry) and reached without crossing a
+    /// reparse point — neither the managed dir (a junctioned managed root
+    /// makes every "contained" path resolve outside) nor the target or
+    /// anything between it and the managed dir (a junctioned <c>{id}</c>
+    /// would make a delete follow the link and remove the ORIGINAL files).
+    /// Lexical containment (see <see cref="ModelFileLocator.IsUnder"/>)
+    /// accepts both the root and junction-traversed paths; this is the
+    /// ownership gate the models-dir classification and the managed delete
+    /// share. A path that does not exist (classification probes) is fine —
+    /// only an actual reparse point, or an entry that cannot be inspected,
+    /// vetoes.
+    /// </summary>
+    internal static bool IsOwnedManagedEntry(string managedDir, string resolvedPath)
+    {
+        if (string.IsNullOrWhiteSpace(managedDir) || string.IsNullOrWhiteSpace(resolvedPath))
+            return false;
+
+        string root, path;
+        try
+        {
+            root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(managedDir));
+            path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(resolvedPath));
+        }
+        catch
+        {
+            return false;
+        }
+
+        // Strictly beneath: the managed dir itself is never an entry.
+        if (string.Equals(path, root, StringComparison.OrdinalIgnoreCase) ||
+            !ModelFileLocator.IsUnder(root, path))
+            return false;
+
+        // The managed dir boundary is part of the check, then the target and
+        // every ancestor up to — excluding — the managed dir. The walk must
+        // terminate AT the managed dir — running past it means the path never
+        // reached the boundary lexically.
+        if (IsReparsePoint(root)) return false;
+        string? current = path;
+        while (current is not null &&
+               !string.Equals(current, root, StringComparison.OrdinalIgnoreCase))
+        {
+            if (IsReparsePoint(current)) return false;
+            current = Path.GetDirectoryName(current);
+        }
+        return current is not null;
+    }
+
+    /// <summary>
+    /// Whether the entry at <paramref name="path"/> is a reparse point
+    /// (junction/symlink). A missing entry is not one; anything that prevents
+    /// the check is treated as one — never delete through something that
+    /// cannot be verified.
+    /// </summary>
+    private static bool IsReparsePoint(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        catch { return true; }
+    }
+
+    /// <summary>
+    /// Full-path, case-insensitive path equality (false when either path
+    /// does not resolve).
+    /// </summary>
+    private static bool IsSamePath(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+        try
+        {
+            return string.Equals(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="resolvedPath"/> is a path the managed delete
+    /// (see <see cref="DeleteManagedModelFile(string, string?)"/>) would act
+    /// on for this id: the direct <c>{id}.gguf</c> still on disk, or a live
+    /// file inside the <c>{id}/</c> import unit (whose whole unit then goes).
+    /// The classification-side counterpart of that selection — a report
+    /// naming no owned entry (the <c>{id}</c> directory itself, a stale path
+    /// whose entry is gone while a sibling replacement remains, an arbitrary
+    /// existing file) is refused by the delete and must never classify as
+    /// <see cref="ModelDeleteKind.ManagedLocal"/>.
+    /// </summary>
+    internal static bool IsOwnedManagedModelPath(string managedDir, string serverModelId, string resolvedPath)
+    {
+        if (!IsSafeManagedEntryName(serverModelId)) return false;
+        var direct = Path.Combine(managedDir, serverModelId + ".gguf");
+        var folder = Path.Combine(managedDir, serverModelId);
+        if (IsSamePath(resolvedPath, direct) && File.Exists(direct))
+            return IsOwnedManagedEntry(managedDir, direct);
+        if (ModelFileLocator.IsUnder(folder, resolvedPath) && File.Exists(resolvedPath) &&
+            Directory.Exists(folder))
+            return IsOwnedManagedEntry(managedDir, folder);
+        return false;
+    }
+
+    /// <summary>
+    /// Deletes a model's file from the app-owned managed models dir — the
+    /// local-delete path for app-managed imports the router's DELETE never
+    /// accepts (<c>source=models_dir</c>). Only strictly-OWNED entries go:
+    /// the direct <c>{id}.gguf</c> or the whole <c>{id}</c> directory of a
+    /// multi-file import (the same order <see cref="FindModelFilePath(string)"/>
+    /// resolves in). The server-reported path only SELECTS between those two
+    /// when it names one of them — a report naming a live FILE inside the
+    /// <c>{id}</c> directory (a shard, a sidecar) deletes the whole import
+    /// unit; a report naming the directory ITSELF selects nothing and is
+    /// refused. Nothing else: inside the managed dir a report that is stale
+    /// (its entry gone while a sibling replacement remains) or names no owned
+    /// entry is refused outright, never falling back to a different entry on
+    /// its behalf. Refuses unsafe ids, the managed dir itself (a report
+    /// naming it is refused outright), and any target reached through a
+    /// reparse point (an <c>{id}</c> junction pointing outside would otherwise
+    /// make the delete follow the link and remove the original files).
+    /// </summary>
+    public bool DeleteManagedModelFile(string serverModelId, string? reportedPath = null)
+        => DeleteManagedModelFile(serverModelId, ManagedModelsDir, reportedPath);
+
+    /// <summary>
+    /// <see cref="DeleteManagedModelFile(string, string?)"/> with the managed
+    /// dir injectable — internal so tests can drive it against temp
+    /// directories.
+    /// </summary>
+    internal static bool DeleteManagedModelFile(
+        string serverModelId, string managedDir, string? reportedPath = null)
+    {
+        // The id names an entry INSIDE the managed dir — never trust it into
+        // a path (see IsSafeManagedEntryName: no separators, no traversal, no
+        // wildcards/quotes/control).
+        if (!IsSafeManagedEntryName(serverModelId))
+            return false;
+
+        // The only two entries this id owns. File-first, matching
+        // FindModelFilePath's pick: when both a direct {id}.gguf and an {id}/
+        // directory exist, the row resolves to the file — deleting the
+        // directory instead would leave the model behind.
+        var direct = Path.Combine(managedDir, serverModelId + ".gguf");
+        var folder = Path.Combine(managedDir, serverModelId);
+
+        // The reported path selects one of the two owned entries — nothing
+        // else. The server may report anything: containment-checked first. A
+        // path inside the {id}/ import unit is the unit as a whole going
+        // away (multi-file imports keep their shards and sidecars together);
+        // any other report is ignored and the id-shaped entries decide.
+        string? target = null;
+        if (!string.IsNullOrWhiteSpace(reportedPath))
+        {
+            // A report naming the managed dir itself is not an owned entry —
+            // and it must never become the recursive delete of the whole
+            // managed dir (the original containment bug, where IsUnder's
+            // acceptance of equality let the root through). Refuse outright:
+            // a report this broken does not get to pick another target
+            // either.
+            if (IsSamePath(reportedPath, managedDir))
+            {
+                Log.Warn("refusing to delete the managed dir itself: " + reportedPath);
+                return false;
+            }
+
+            if (ModelFileLocator.IsUnder(managedDir, reportedPath))
+            {
+                // Inside the managed dir a report selects only the entry it
+                // still names: the direct {id}.gguf, or — for a live FILE
+                // inside the {id}/ import unit (a shard, a sidecar) — the
+                // whole unit (multi-file imports keep their parts together).
+                // A report naming the unit's directory itself selects
+                // nothing. Never a fallback to a different entry on a
+                // report's behalf: a STALE report (its entry gone while a
+                // sibling replacement remains — model/old.gguf reported with
+                // only model/new.gguf on disk) and an arbitrary existing path
+                // that names no owned entry are both refused.
+                if (IsSamePath(reportedPath, direct) && File.Exists(direct))
+                    target = direct;
+                else if (ModelFileLocator.IsUnder(folder, reportedPath) &&
+                         File.Exists(reportedPath) && Directory.Exists(folder))
+                    target = folder;
+                else
+                {
+                    Log.Warn("ignoring managed delete report that names no live owned entry: " + reportedPath);
+                    return false;
+                }
+            }
+            // else: a report outside the managed dir names nothing this id
+            // owns — the id-shaped artifacts decide below.
+        }
+
+        // No usable report? The id-shaped artifacts, file first.
+        target ??= File.Exists(direct) ? direct
+            : Directory.Exists(folder) ? folder
+            : null;
+
+        // Ownership gate: strictly beneath the managed dir and reached
+        // without crossing a reparse point (see IsOwnedManagedEntry) — a {id}
+        // junction (or any directory between it and the managed dir) pointing
+        // outside would make Directory.Delete/File.Delete follow the link and
+        // remove the ORIGINAL files.
+        if (target is null) return false;
+        if (!IsOwnedManagedEntry(managedDir, target))
+        {
+            Log.Warn("refusing to delete managed model outside the app-owned entries: " + target);
+            return false;
+        }
+
+        try
+        {
+            if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
+            else File.Delete(target);
+            Log.Info($"removed managed model file: {target}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn(ex, "could not remove managed model file: " + target);
             return false;
         }
     }
@@ -4716,14 +5823,46 @@ public sealed class LlamaManager
     /// repo while the download is in flight (the quant resolves only on
     /// completion), while <paramref name="wantedId"/> is the repo:quant form
     /// the download was started with.
+    /// <para>When <b>both</b> ids carry a quant suffix (the text after the
+    /// last <c>:</c> following the repo's first <c>/</c>), the quants must
+    /// also be equal, case-insensitively: matching on the repo alone would
+    /// cross-terminate concurrent downloads of the same repo in different
+    /// quants (e.g. Q4_0 and Q8_0), letting one download's terminal event
+    /// complete — or fail — the other's watcher. An id without a quant suffix
+    /// keeps the bare-repo matching above.</para>
     /// </summary>
     internal static bool SameDownloadModel(string eventId, string wantedId)
     {
         if (eventId == "*") return true;
         if (string.Equals(eventId, wantedId, StringComparison.OrdinalIgnoreCase)) return true;
+
+        // Both ids pin a quant: the bare-repo match below is not enough — the
+        // quants must agree for the event to belong to this download.
+        var eventQuant = QuantSuffix(eventId);
+        var wantedQuant = QuantSuffix(wantedId);
+        if (eventQuant is not null && wantedQuant is not null &&
+            !string.Equals(eventQuant, wantedQuant, StringComparison.OrdinalIgnoreCase))
+            return false;
+
         var eventRepo = eventId.Split(':')[0];
         var wantedRepo = wantedId.Split(':')[0];
         return string.Equals(eventRepo, wantedRepo, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// A server model id's quant suffix — the text after the last <c>:</c>
+    /// that follows the repo's first <c>/</c> (e.g. <c>Q4_0</c> in
+    /// <c>ggml-org/gemma-3-4b-it-GGUF:Q4_0</c>) — or <c>null</c> when the id
+    /// carries no quant suffix: the bare repo the server uses while a download
+    /// is in flight.
+    /// </summary>
+    private static string? QuantSuffix(string id)
+    {
+        var slash = id.IndexOf('/');
+        var colon = id.LastIndexOf(':');
+        return slash >= 0 && colon > slash && colon + 1 < id.Length
+            ? id[(colon + 1)..]
+            : null;
     }
 
     /// <summary>
@@ -4936,6 +6075,17 @@ public sealed class LlamaManager
 
     // ---- Install ----
 
+    /// <summary>One install.ps1 run's outcome: the PowerShell exit code
+    /// plus the complete stdout/stderr text as the user sees it (the streams
+    /// the pumps reported line by line, with PowerShell's CLIXML blocks
+    /// filtered out — the unfiltered text stays in the debug log). A non-zero
+    /// exit code is data, not an exception.</summary>
+    internal sealed record InstallerProcessRun(int ExitCode, string Stdout, string Stderr);
+
+    /// <summary>One ceiling for the whole install-script download (headers
+    /// AND body) — a hostile trickling endpoint must not stretch it.</summary>
+    private const int ScriptDownloadTimeoutSeconds = 30;
+
     /// <summary>
     /// Absolute path of Windows PowerShell 5.1 — the interpreter the install
     /// script runs under. Internal so tests can pin the invariant.
@@ -4951,13 +6101,21 @@ public sealed class LlamaManager
     /// (system certificate store validation, no custom cert callback). The
     /// download is pinned to the exact HTTPS URL and bounded in size (see
     /// <see cref="InstallScriptIntegrity"/>); redirects are refused rather
-    /// than followed, and the body's SHA-256 is logged so an install is
-    /// auditable after the fact; it is deliberately not pinned to a
+    /// body's SHA-256 is logged so an install is
+    /// is auditable after the fact; it is deliberately not pinned to a
     /// build-time hash — install.ps1 is revised independently of the app, and
-    /// a stale pin blocked runtime upgrades. Throws on any integrity failure,
-    /// a non-zero exit code, or a download failure.
+    /// a stale pin blocked runtime upgrades. The download budget expiring is a
+    /// <see cref="TimeoutException"/> (a failed install, never a caller
+    /// cancellation); a non-zero exit code is NOT an exception here — it is
+    /// returned in <see cref="InstallerProcessRun.ExitCode"/> with the streamed
+    /// output so the caller reports it verbatim. Once PowerShell has started,
+    /// cancellation kills the whole process tree and drains the output pumps
+    /// (boundedly) before this returns/throws — the run never leaves an orphan
+    /// installer behind, and the exit code and captured output of a started run
+    /// are always reported, never the pre-process sentinel.
     /// </summary>
-    private static async Task DownloadAndRunInstallerAsync(CancellationToken cancel)
+    private static async Task<InstallerProcessRun> DownloadAndRunInstallerAsync(
+        InstallAttemptOptions options, IProgress<InstallOutput>? progress, CancellationToken cancel)
     {
         byte[] scriptBytes;
 
@@ -4969,26 +6127,39 @@ public sealed class LlamaManager
         using (var handler = new SocketsHttpHandler { AllowAutoRedirect = false })
         using (var client = new HttpClient(handler))
         {
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = TimeSpan.FromSeconds(ScriptDownloadTimeoutSeconds);
             client.DefaultRequestHeaders.UserAgent.ParseAdd(HttpUserAgent.Value);
 
-            // One 30s budget across headers AND body: with
+            // One budget across headers AND body: with
             // ResponseHeadersRead, the HttpClient timeout only covers the
             // headers, and a hostile trickling endpoint could otherwise
             // stretch the body read indefinitely (bytes are capped, time
             // wasn't).
-            using var budget = WithTimeout(TimeSpan.FromSeconds(30), cancel);
-            using var resp = await client.GetAsync(
-                InstallScriptUrl, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            using var budget = WithTimeout(TimeSpan.FromSeconds(ScriptDownloadTimeoutSeconds), cancel);
+            try
+            {
+                using var resp = await client.GetAsync(
+                    InstallScriptUrl, HttpCompletionOption.ResponseHeadersRead, budget.Token);
 
-            var responseVerdict = InstallScriptIntegrity.ValidateResponse(
-                (int)resp.StatusCode, resp.RequestMessage?.RequestUri, resp.Content.Headers.ContentLength);
-            if (!InstallScriptIntegrity.IsOk(responseVerdict))
-                throw new IOException(
-                    $"Refusing to run install.ps1: {InstallScriptIntegrity.Describe(responseVerdict)}.");
+                var responseVerdict = InstallScriptIntegrity.ValidateResponse(
+                    (int)resp.StatusCode, resp.RequestMessage?.RequestUri, resp.Content.Headers.ContentLength);
+                if (!InstallScriptIntegrity.IsOk(responseVerdict))
+                    throw new IOException(
+                        $"Refusing to run install.ps1: {InstallScriptIntegrity.Describe(responseVerdict)}.");
 
-            await using var stream = await resp.Content.ReadAsStreamAsync(budget.Token);
-            scriptBytes = await InstallScriptIntegrity.ReadBoundedAsync(stream, cancel: budget.Token);
+                await using var stream = await resp.Content.ReadAsStreamAsync(budget.Token);
+                scriptBytes = await InstallScriptIntegrity.ReadBoundedAsync(stream, cancel: budget.Token);
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+                // The download budget (or the client timeout), NOT the caller's
+                // token: a timed-out script download is a failed install — a
+                // result carrying a FailureMessage — never a cancellation the
+                // caller is owed. Say so instead of surfacing a bare
+                // "The operation was canceled."
+                throw new TimeoutException(
+                    $"Downloading install.ps1 timed out after {ScriptDownloadTimeoutSeconds} seconds.");
+            }
         }
 
         var sha256 = InstallScriptIntegrity.Sha256Hex(scriptBytes);
@@ -4999,10 +6170,9 @@ public sealed class LlamaManager
         // Fileless execution: base64(UTF-16LE) of the validated script for
         // PowerShell's -EncodedCommand. Nothing is written to disk — the
         // body travels from the (hash-logged) response through memory into
-        // the interpreter. The payload is
-        // public script content, so its brief visibility on the child's
-        // command line (WMI/process listings) leaks nothing; the size
-        // guard keeps it inside the CreateProcess command-line limit.
+        // the interpreter. The payload is public script content, so its brief
+        // visibility on the child's command line (WMI/process listings) leaks
+        // nothing; the size guard keeps it inside the CreateProcess limit.
         var encodedScript = InstallScriptIntegrity.EncodeCommand(scriptBytes);
 
         var psi = new ProcessStartInfo
@@ -5024,7 +6194,9 @@ public sealed class LlamaManager
         // LLAMA_VERSION environment variable — inject the pinned tag into the
         // child's environment (never by editing the script bytes). Every
         // install funnels through here, so every install delivers the pin.
-        psi.Environment["LLAMA_VERSION"] = LlamaVersion.LLAMA_VERSION;
+        // The onboarding REQUIRE_RUNTIME switch rides the same environment
+        // (see ApplyInstallEnvironment).
+        ApplyInstallEnvironment(psi.Environment, options);
 
         // -EncodedCommand runs the in-memory payload without a script
         // file. -ExecutionPolicy Bypass is kept for parity with the old
@@ -5035,28 +6207,156 @@ public sealed class LlamaManager
         psi.ArgumentList.Add("-NoProfile");
         psi.ArgumentList.Add("-ExecutionPolicy");
         psi.ArgumentList.Add("Bypass");
+        // Keep host/information/progress records as readable text instead of
+        // the CLIXML PowerShell otherwise emits for redirected output.
+        psi.ArgumentList.Add("-OutputFormat");
+        psi.ArgumentList.Add("Text");
         psi.ArgumentList.Add("-EncodedCommand");
         psi.ArgumentList.Add(encodedScript);
 
-        Log.Info($"running install.ps1 from {InstallScriptUrl} (LLAMA_VERSION={LlamaVersion.LLAMA_VERSION})");
+        Log.Info($"running install.ps1 from {InstallScriptUrl} (LLAMA_VERSION={LlamaVersion.LLAMA_VERSION}, REQUIRE_RUNTIME={options.RequireRuntime})");
         using var proc = new Process();
         proc.StartInfo = psi;
         if (!proc.Start())
             throw new InvalidOperationException("Could not start the install script.");
 
-        // Stream output to debug traces for diagnostics; not surfaced to the UI.
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancel);
-        var stderrTask = proc.StandardError.ReadToEndAsync(cancel);
-        await proc.WaitForExitAsync(cancel);
-        Log.Debug($"install.ps1 exit code {proc.ExitCode}");
+        // Stream both pipes line by line as they arrive (the onboarding UI
+        // shows the script's live output) while retaining the complete raw
+        // text for diagnostics — the captures also filter PowerShell's CLIXML
+        // blocks out of the line stream and the run text. The run's real exit
+        // code travels with it — see InstallerProcessRun.
+        // The captures live HERE, not inside the pumps: a pump that fails or
+        // never finishes must not cost the result the output that already
+        // arrived, or the real exit code (never the pre-process -1/empty
+        // sentinel once PowerShell has run).
+        var stdoutCapture = new InstallOutputCapture(isError: false);
+        var stderrCapture = new InstallOutputCapture(isError: true);
+        var stdoutTask = PumpOutputAsync(proc.StandardOutput, stdoutCapture, progress, cancel);
+        var stderrTask = PumpOutputAsync(proc.StandardError, stderrCapture, progress, cancel);
+        try
+        {
+            await proc.WaitForExitAsync(cancel);
+        }
+        catch
+        {
+            // Cancellation (or a failed wait) must never orphan the installer:
+            // install.ps1 spawns children (downloads, extractors) that would
+            // keep running — and keep racing the next attempt over the install
+            // dir once the gate is released — so kill the whole tree and drain
+            // the pumps (boundedly) before this unwinds and the gate frees.
+            TryKillProcessTree(proc);
+            await DrainPumpsAsync(stdoutTask, stderrTask, OutputDrainTimeout);
+            throw;
+        }
 
-        var stdout = await stdoutTask;
-        var stderr = await stderrTask;
-        
-        if (stdout.Length > 0) Log.Debug($"install.ps1 stdout: {stdout.Trim()}");
-        if (stderr.Length > 0) Log.Debug($"install.ps1 stderr: {stderr.Trim()}");
-        if (proc.ExitCode != 0)
-            throw new IOException($"install.ps1 exited with code {proc.ExitCode}.\n{stderr}");
+        // The process is gone: the pipes drain to EOF unless a grandchild
+        // inherited the write handles — bound the wait so that can't hang the
+        // install (and its gate) forever. Either way the captured text so far
+        // is the result's.
+        await DrainPumpsAsync(stdoutTask, stderrTask, OutputDrainTimeout);
+        var stdout = stdoutCapture.Text;
+        var stderr = stderrCapture.Text;
+
+        Log.Debug($"install.ps1 exit code {proc.ExitCode}");
+        // The debug log keeps the RAW streams (CLIXML included) — filtering is
+        // for the user-visible output, never for the diagnostic record.
+        if (stdoutCapture.RawText.Length > 0) Log.Debug($"install.ps1 stdout: {stdoutCapture.RawText.Trim()}");
+        if (stderrCapture.RawText.Length > 0) Log.Debug($"install.ps1 stderr: {stderrCapture.RawText.Trim()}");
+        return new InstallerProcessRun(proc.ExitCode, stdout, stderr);
+    }
+
+    /// <summary>
+    /// The install attempt's child-environment mapping, pure for tests: the
+    /// pinned <see cref="LlamaVersion.LLAMA_VERSION"/> is always injected (never
+    /// by editing the script bytes); <c>REQUIRE_RUNTIME=1</c> is set only for
+    /// the onboarding first attempt (<see cref="InstallAttemptOptions.RequireRuntime"/>),
+    /// and every other attempt REMOVES it — the child inherits our environment
+    /// block, so a leaked or user-set value must never silently keep the
+    /// strict mode alive on the fallback retry.
+    /// </summary>
+    internal static void ApplyInstallEnvironment(
+        IDictionary<string, string?> environment, InstallAttemptOptions options)
+    {
+        environment["LLAMA_VERSION"] = LlamaVersion.LLAMA_VERSION;
+        if (options.RequireRuntime)
+            environment["REQUIRE_RUNTIME"] = "1";
+        else
+            environment.Remove("REQUIRE_RUNTIME");
+    }
+
+    /// <summary>
+    /// Copies one redirected installer pipe into <paramref name="capture"/>
+    /// (see <see cref="InstallOutputCapture"/>), reporting each completed
+    /// CLIXML-filtered line through <paramref name="progress"/> as it
+    /// arrives. The capture is caller-owned, so the text already read survives
+    /// a pump that fails or is abandoned — it is the run's output whatever
+    /// happens to the pipe. A read that fails (the killed tree's broken pipe,
+    /// a throwing progress sink)
+    /// ends the pump quietly after the trailing partial line is flushed to
+    /// <paramref name="progress"/>; the stream otherwise runs to EOF.
+    /// Internal for tests.
+    /// </summary>
+    internal static async Task PumpOutputAsync(
+        TextReader reader, InstallOutputCapture capture, IProgress<InstallOutput>? progress, CancellationToken cancel)
+    {
+        try
+        {
+            var buffer = new char[2048];
+            int read;
+            while ((read = await reader.ReadAsync(buffer.AsMemory(), cancel)) > 0)
+            {
+                foreach (var line in capture.Append(buffer.AsSpan(0, read)))
+                    progress?.Report(line);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The attempt is being cancelled and its tree killed elsewhere —
+            // the capture keeps everything read so far.
+        }
+        catch (Exception ex)
+        {
+            Log.Warn(ex, "install output pump stopped early");
+        }
+        if (capture.Flush() is { } trailing) progress?.Report(trailing);
+    }
+
+    /// <summary>How long a finished (or killed) install waits for its output
+    /// pumps before giving up on a grandchild that inherited the pipe
+    /// handles.</summary>
+    private static readonly TimeSpan OutputDrainTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Awaits the output pumps with a ceiling: a grandchild process that
+    /// inherited the redirected pipe handles keeps them open after the install
+    /// tree is gone, and an unbounded wait would hang the attempt — and its
+    /// gate — forever. True when the pumps finished inside
+    /// <paramref name="bound"/>. Internal for tests.
+    /// </summary>
+    internal static async Task<bool> DrainPumpsAsync(Task stdout, Task stderr, TimeSpan bound)
+    {
+        var both = Task.WhenAll(stdout, stderr);
+        if (await Task.WhenAny(both, Task.Delay(bound)) != both) return false;
+        try { await both; }
+        catch (Exception ex) { Log.Warn(ex, "install output pump failed"); }
+        return true;
+    }
+
+    /// <summary>
+    /// Kills the install script's entire process tree — install.ps1 spawns
+    /// downloader/extractor children that outlive a plain kill — and waits
+    /// (boundedly) for the kill to land, so the install gate is never released
+    /// while an orphaned installer can still touch the install and scratch
+    /// dirs.
+    /// </summary>
+    private static void TryKillProcessTree(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+            proc.WaitForExit((int)OutputDrainTimeout.TotalMilliseconds);
+        }
+        catch (Exception ex) { Log.Warn(ex, "failed to kill the install script process tree"); }
     }
 
     // ---- Version ----

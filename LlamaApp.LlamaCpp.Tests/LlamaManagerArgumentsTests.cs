@@ -18,13 +18,22 @@ namespace LlamaApp.LlamaCpp.Tests;
 public sealed class LlamaManagerArgumentsTests
 {
     [Fact]
-    public void BuildServeArguments_AlwaysStartsWithServeHostPortAndJinja()
+    public void BuildServeArguments_AlwaysStartsWithServeHostPortJinjaAndAgent()
     {
         var args = LlamaManager.BuildServeArguments(9931, "0.0.0.0", -1, 0, null, null, null, null);
 
         Assert.Equal(
-            new[] { "serve", "--host", "0.0.0.0", "--port", "9931", "--jinja" },
-            args.Take(6));
+            new[] { "serve", "--host", "0.0.0.0", "--port", "9931", "--jinja", "--agent" },
+            args.Take(7));
+    }
+
+    [Fact]
+    public void BuildServeArguments_OmitsAgent_WhenDisabled()
+    {
+        var args = LlamaManager.BuildServeArguments(
+            9931, "127.0.0.1", -1, 0, null, null, null, null, agentModeEnabled: false);
+
+        Assert.DoesNotContain("--agent", args);
     }
 
     [Fact]
@@ -158,7 +167,7 @@ public sealed class LlamaManagerArgumentsTests
         Assert.True(flagIndex >= 0);
         Assert.Equal(@"C:\Users\me\AppData\Local\Llama\models", args[flagIndex + 1]);
         // App-owned block: sits with the other built-ins, before the custom tail.
-        Assert.True(flagIndex < args.IndexOf("--jinja") + 2);
+        Assert.True(flagIndex < args.IndexOf("--models-max"));
     }
 
     [Fact]

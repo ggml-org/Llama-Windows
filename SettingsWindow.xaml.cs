@@ -10,9 +10,10 @@ namespace LlamaApp
     /// after the Windows 11 Settings app: a left NavigationView with three
     /// pages — General (launch at startup, local models cache), Identity
     /// (Hugging Face token) and Llama (server port, listen address, idle model
-    /// unload, KV cache quantization, custom serve arguments, per-model
-    /// overrides). Saves
-    /// to <see cref="Settings"/> on Save; discards on Cancel.
+    /// unload, KV cache quantization, agent mode, custom serve arguments,
+    /// per-model overrides). Saves
+    /// to <see cref="Settings"/> on Save — staged in a draft and committed
+    /// only after the draft passes validation; discards on Cancel.
     /// </summary>
     public sealed partial class SettingsWindow : Window
     {
@@ -142,6 +143,7 @@ namespace LlamaApp
             ModelsMaxBox.Value = s.MaxLoadedModels;
             SelectComboBoxTag(KvCacheKBox, s.CacheTypeK, "f16");
             SelectComboBoxTag(KvCacheVBox, s.CacheTypeV, "f16");
+            AgentModeBox.IsChecked = s.AgentModeEnabled;
             CustomArgsBox.Text = s.CustomServeArguments ?? "";
             CustomArgsErrorText.Text = "";
             CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
@@ -582,32 +584,106 @@ namespace LlamaApp
                 _modelFolders.Remove(folder);
         }
 
+        /// <summary>
+        /// Stages every setting this window edits from the UI controls into a
+        /// scratch <see cref="Settings"/> draft. Nothing shared is touched
+        /// here: Save_Click validates the draft and only then commits it to
+        /// <see cref="Settings.Current"/> (see
+        /// <see cref="Settings.ApplyEditableFrom"/>), so a rejected save or a
+        /// Cancel leaves the singleton and settings.json exactly as they were.
+        /// </summary>
+        private Settings BuildDraft()
+        {
+            // The stored API key is seeded so a commit keeps it (a disabled
+            // requirement keeps the key — re-enabling, a later non-loopback
+            // bind or an adopted server reuses it); a key that is actually
+            // required is generated in Save_Click, after validation.
+            var draft = new Settings
+            {
+                HuggingFaceToken = TokenBox.Password,
+                CacheDirectory = CacheBox.Text.Trim(),
+
+                // The NumberBox clamps to 1–65535 while editing; an empty box
+                // reads as NaN — fall back to the default port in that case.
+                // Applied live after Save: a running app-managed server restarts
+                // on the new endpoint (see ApplyLlamaSettingsAsync).
+                ServerPort = double.IsNaN(PortBox.Value)
+                    ? Llama.LlamaManager.DefaultServerPort
+                    : (int)PortBox.Value,
+
+                // The ComboBox items carry the IPv4 address in their Tag. Applied
+                // live like the port — the manager rebinds its REST client and
+                // restarts the server.
+                ListenAddress = (ListenAddressBox.SelectedItem as ComboBoxItem)?.Tag as string
+                    ?? Common.ListenAddresses.Localhost,
+
+                // The user's loopback opt-in (the forced non-loopback
+                // requirement is derived from the listen address, not stored).
+                RequireServerApiKey = _apiKeyRequiredChoice,
+                ServerApiKey = Settings.Current.ServerApiKey,
+
+                CustomServeArguments = CustomArgsBox.Text.Trim(),
+
+                // llama.cpp's built-in agent tools and CORS proxy (--agent).
+                // A launch flag: applied live via the post-save server restart.
+                AgentModeEnabled = AgentModeBox.IsChecked == true,
+
+                // Mirrored into settings.json as a hint for the checkbox on
+                // next open (LoadCurrent still re-reads the real OS state,
+                // which Save_Click updates).
+                LaunchAtStartup = LaunchAtStartupBox.IsChecked == true,
+
+                // Seeded from the stored value: an unrecognized selection keeps
+                // it (see the parse below).
+                IdleUnloadSeconds = Settings.Current.IdleUnloadSeconds,
+            };
+
+            // The ComboBox items carry the seconds in their Tag. A launch
+            // argument — applied live via the post-save server restart.
+            if ((IdleUnloadBox.SelectedItem as Microsoft.UI.Xaml.Controls.ComboBoxItem)?.Tag is string idleTag
+                && int.TryParse(idleTag, out var idleSeconds))
+                draft.IdleUnloadSeconds = idleSeconds;
+
+            // 0 = unlimited; the NumberBox enforces non-negative values, and an
+            // empty box reads as NaN — fall back to the default (unlimited).
+            // A launch flag: applied live via the post-save server restart.
+            draft.MaxLoadedModels = double.IsNaN(ModelsMaxBox.Value)
+                ? 0
+                : (int)Math.Clamp(ModelsMaxBox.Value, 0, int.MaxValue);
+
+            // The K/V ComboBox items carry the cache type in their Tag.
+            // Launch arguments — applied live via the post-save server restart.
+            draft.CacheTypeK = (KvCacheKBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "f16";
+            draft.CacheTypeV = (KvCacheVBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "f16";
+
+            // The enrolled model folders as edited in this window. The draft's
+            // list is draft-private (no lock needed); the commit copies it into
+            // the shared list under that list's lock.
+            foreach (var folder in _modelFolders)
+                draft.ModelFolders.Add(folder);
+
+            return draft;
+        }
+
         private async void Save_Click(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
         {
-            var s = Settings.Current;
-            s.HuggingFaceToken = TokenBox.Password;
-            s.CacheDirectory = CacheBox.Text.Trim();
-
-            // The NumberBox clamps to 1–65535 while editing; an empty box
-            // reads as NaN — fall back to the default port in that case.
-            // Applied live after Save: a running app-managed server restarts
-            // on the new endpoint (see ApplyLlamaSettingsAsync).
-            s.ServerPort = double.IsNaN(PortBox.Value)
-                ? Llama.LlamaManager.DefaultServerPort
-                : (int)PortBox.Value;
-
-            // The ComboBox items carry the IPv4 address in their Tag. Applied
-            // live like the port — the manager rebinds its REST client and
-            // restarts the server.
-            var selectedListen = (ListenAddressBox.SelectedItem as ComboBoxItem)?.Tag as string
-                ?? Common.ListenAddresses.Localhost;
+            // Stage everything the controls edit into a draft and put it
+            // through every validation BEFORE any of it touches
+            // Settings.Current: a rejected save (or a Cancel after one) must
+            // leave the singleton and settings.json untouched — otherwise an
+            // unrelated later save (e.g. a per-model context-length change in
+            // the main window) would persist the discarded edits along with
+            // its own.
+            var draft = BuildDraft();
 
             // Anything beyond loopback publishes the server to the network.
             // Make that an explicit, informed choice: confirm when the
-            // selection moves off localhost (the app then protects the server
-            // with an API key — see below).
-            if (Common.ServerAuth.RequiresApiKey(selectedListen) &&
-                !string.Equals(selectedListen, s.ListenAddress, StringComparison.OrdinalIgnoreCase))
+            // selection moves off the currently saved address (the app then
+            // protects the server with an API key — see below). Compared
+            // against Settings.Current, since the draft is what the window
+            // wants, not what is configured.
+            if (Common.ServerAuth.RequiresApiKey(draft.ListenAddress) &&
+                !string.Equals(draft.ListenAddress, Settings.Current.ListenAddress, StringComparison.OrdinalIgnoreCase))
             {
                 bool confirmed;
                 try
@@ -629,71 +705,51 @@ namespace LlamaApp
                 if (!confirmed) return;
             }
 
-            s.ListenAddress = selectedListen;
-            // The user's loopback opt-in (the forced non-loopback requirement
-            // is derived from the listen address, not stored here).
-            s.RequireServerApiKey = _apiKeyRequiredChoice;
+            // All validation runs against the draft — an open quote or a
+            // reserved flag in the serve arguments (managed by the app — e.g.
+            // --host, --port, --api-key) would otherwise only surface as a
+            // launch failure after the user has already closed the window. On
+            // failure the draft is dropped whole: nothing applied, nothing
+            // saved.
+            if (SettingsDraftValidation.Validate(draft) is { } validationError)
+            {
+                CustomArgsErrorText.Text = validationError;
+                CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+                return;
+            }
+            CustomArgsErrorText.Text = "";
+            CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+
             // Ensure an app-generated key exists when one is required (forced
             // beyond localhost, opted-in on loopback); it is handed to the
             // server via the LLAMA_API_KEY environment variable when the
             // server starts (the post-save apply restarts a running
             // app-managed one) and copied via the flyout footer's lock glyph.
-            // A disabled requirement keeps the stored key, so re-enabling (or a later
-            // non-loopback bind, or an adopted server) reuses it.
-            if (Common.ServerAuth.IsApiKeyRequired(s.RequireServerApiKey, selectedListen) &&
-                string.IsNullOrWhiteSpace(s.ServerApiKey))
+            if (Common.ServerAuth.IsApiKeyRequired(draft.RequireServerApiKey, draft.ListenAddress) &&
+                string.IsNullOrWhiteSpace(draft.ServerApiKey))
             {
-                s.ServerApiKey = Common.ServerAuth.GenerateApiKey();
+                draft.ServerApiKey = Common.ServerAuth.GenerateApiKey();
                 Common.Log.Info("generated a server API key");
             }
 
-            // The ComboBox items carry the seconds in their Tag. A launch
-            // argument — applied live via the post-save server restart.
-            if ((IdleUnloadBox.SelectedItem as Microsoft.UI.Xaml.Controls.ComboBoxItem)?.Tag is string idleTag
-                && int.TryParse(idleTag, out var idleSeconds))
-                s.IdleUnloadSeconds = idleSeconds;
+            // Commit the validated draft to the singleton — the one place
+            // shared state changes — and persist it. The settings collections
+            // stay shared BY REFERENCE with the server-launch path (the commit
+            // updates the folder list in place), so a running server picks the
+            // change up via the preset reload below: new models appear in the
+            // list within a second (the /models poller), removed folders'
+            // models drop out the same way. Unconditional: the reload is a
+            // no-op when no server is running, and detecting "did the folder
+            // list actually change" would cost more than the reload itself.
+            var s = Settings.Current;
+            s.ApplyEditableFrom(draft);
 
-            // 0 = unlimited; the NumberBox enforces non-negative values, and an
-            // empty box reads as NaN — fall back to the default (unlimited).
-            // A launch flag: applied live via the post-save server restart.
-            s.MaxLoadedModels = double.IsNaN(ModelsMaxBox.Value)
-                ? 0
-                : (int)Math.Clamp(ModelsMaxBox.Value, 0, int.MaxValue);
-
-            // The K/V ComboBox items carry the cache type in their Tag.
-            // Launch arguments — applied live via the post-save server
-            // restart.
-            s.CacheTypeK = (KvCacheKBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "f16";
-            s.CacheTypeV = (KvCacheVBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "f16";
-
-            // Validate the free-form serve arguments before saving: an open
-            // quote or a reserved flag (managed by the app — e.g. --host,
-            // --port, --api-key) would otherwise only surface as a launch
-            // failure after the user has already closed the window.
+            // Apply the startup preference to the OS (create/delete the .lnk);
+            // the committed flag mirrors it into settings.json as a hint for
+            // the checkbox on next open.
             try
             {
-                var tokens = Common.ArgumentTokenizer.Tokenize(CustomArgsBox.Text);
-                if (Common.ServeArgumentPolicy.Validate(tokens) is { } reservedError)
-                    throw new FormatException(reservedError);
-                CustomArgsErrorText.Text = "";
-                CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
-            }
-            catch (FormatException ex)
-            {
-                CustomArgsErrorText.Text = ex.Message;
-                CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
-                return;
-            }
-            s.CustomServeArguments = CustomArgsBox.Text.Trim();
-
-            // Apply the startup preference to the OS (create/delete the .lnk)
-            // and mirror it into settings.json as a hint for the checkbox on
-            // next open (LoadCurrent still re-reads the real OS state).
-            var wantStartup = LaunchAtStartupBox.IsChecked == true;
-            s.LaunchAtStartup = wantStartup;
-            try
-            {
-                if (wantStartup) StartupHelper.Register();
+                if (draft.LaunchAtStartup) StartupHelper.Register();
                 else StartupHelper.Unregister();
             }
             catch (Exception ex)
@@ -701,23 +757,6 @@ namespace LlamaApp
                 Common.Log.Warn(ex, "startup shortcut update failed");
             }
 
-            // Commit the enrolled model folders. The settings list is shared BY
-            // REFERENCE with the server-launch path (like the other per-model
-            // dictionaries), so it is mutated in place. A running server picks
-            // the change up via the preset reload — new models appear in the
-            // list within a second (the /models poller), removed folders'
-            // models drop out the same way. Unconditional: the reload is a
-            // no-op when no server is running, and detecting "did the folder
-            // list actually change" would cost more than the reload itself.
-            // Mutated under the list's lock — the INI renderer scans it from a
-            // background thread (WriteContextPresetsIniAsync), and a scan
-            // racing Clear/Add is undefined for List<T>.
-            lock (s.ModelFolders)
-            {
-                s.ModelFolders.Clear();
-                foreach (var folder in _modelFolders)
-                    s.ModelFolders.Add(folder);
-            }
             // Re-point the model-folder watchers at the new list (they also
             // retry folders whose watcher failed earlier).
             EnrolledFolderWatch.SyncFolders();
@@ -892,6 +931,40 @@ namespace LlamaApp
             return new(OverrideApplyOutcome.Deferred,
                 "Overrides saved — they'll apply when the llama server next runs.",
                 IsError: false);
+        }
+    }
+
+    /// <summary>
+    /// Pure validation for the settings window's Save draft — kept out of
+    /// <see cref="SettingsWindow"/> so the rules are unit-testable (the test
+    /// host can't construct a Window). Save runs the whole draft through
+    /// <see cref="Validate"/> before anything is committed to
+    /// <see cref="Settings.Current"/>; a non-null result is the message shown
+    /// next to the offending control and the draft is dropped untouched.
+    /// </summary>
+    internal static class SettingsDraftValidation
+    {
+        /// <summary>
+        /// The first rule <paramref name="draft"/> breaks, as a message for
+        /// the user, or null when the draft may be committed. Currently the
+        /// only rule: the free-form serve arguments must tokenize (an open
+        /// quote — see <see cref="Common.ArgumentTokenizer.Tokenize"/>) and
+        /// must not carry a reserved flag the app manages itself (see
+        /// <see cref="Common.ServeArgumentPolicy.Validate"/>) — checked here
+        /// so a bad value surfaces before the window closes, not as a launch
+        /// failure later.
+        /// </summary>
+        public static string? Validate(Settings draft)
+        {
+            try
+            {
+                var tokens = Common.ArgumentTokenizer.Tokenize(draft.CustomServeArguments);
+                return Common.ServeArgumentPolicy.Validate(tokens);
+            }
+            catch (FormatException ex)
+            {
+                return ex.Message;
+            }
         }
     }
 }

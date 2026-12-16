@@ -74,7 +74,8 @@ public static class LocalModelImport
     /// its <c>mmproj</c>/draft/shard companions. Re-importing an identical
     /// set is a no-op — a hard link IS the opened file, so later edits to it
     /// are automatically the import's content. A <i>stale</i> import with the
-    /// same name is replaced by the new one.
+    /// same name is replaced by the new one — staged first, so a failed
+    /// replacement keeps the old import.
     /// </summary>
     public static LocalModelImportResult Import(string sourcePath, string modelsDir)
     {
@@ -257,7 +258,6 @@ public static class LocalModelImport
         var targetPath = Path.Combine(modelsDir, modelId + ".gguf");
         var normalizedSource = Path.GetFullPath(sourcePath);
         var normalizedTarget = Path.GetFullPath(targetPath);
-        var replacedExisting = false;
 
         // Opening a file that already lives in the models dir (a re-open of an
         // imported model) — it IS the import.
@@ -265,27 +265,39 @@ public static class LocalModelImport
             return new LocalModelImportResult(
                 LocalModelImportOutcome.AlreadyPresent, modelId, targetPath, ReplacedExisting: false);
 
-        if (File.Exists(targetPath))
+        var replacedExisting = File.Exists(targetPath);
+        if (replacedExisting && IsSameContent(sourcePath, targetPath))
+            return new LocalModelImportResult(
+                LocalModelImportOutcome.AlreadyPresent, modelId, targetPath, ReplacedExisting: false);
+
+        // Stage beside the target and swap in only once the staged file is
+        // complete: a link/copy that fails (locked source, full drive) must
+        // leave the previous import in place — deleting it first would strand
+        // the user with neither model. The swap is one overwrite-rename of the
+        // staged file; the old target is never deleted beforehand.
+        var stagingPath = NewOwnedSiblingPath(modelsDir, StagingPrefix);
+        try
         {
-            if (IsSameContent(sourcePath, targetPath))
-                return new LocalModelImportResult(
-                    LocalModelImportOutcome.AlreadyPresent, modelId, targetPath, ReplacedExisting: false);
-
-            File.Delete(targetPath);
-            replacedExisting = true;
+            var linked = LinkOrCopy(sourcePath, stagingPath, modelsDir);
+            File.Move(stagingPath, targetPath, overwrite: true);
+            return new LocalModelImportResult(
+                linked ? LocalModelImportOutcome.Linked : LocalModelImportOutcome.Copied,
+                modelId, targetPath, replacedExisting);
         }
-
-        var linked = LinkOrCopy(sourcePath, targetPath, modelsDir);
-        return new LocalModelImportResult(
-            linked ? LocalModelImportOutcome.Linked : LocalModelImportOutcome.Copied,
-            modelId, targetPath, replacedExisting);
+        catch
+        {
+            // Only the staging file this call created.
+            TryDeleteFile(stagingPath);
+            throw;
+        }
     }
 
     /// <summary>
     /// The directory layout: <c>&lt;modelsDir&gt;/&lt;id&gt;/</c> holding the main
     /// model plus its sidecars, each under its original name — the shape
     /// llama.cpp's scanner auto-matches companions in. The whole directory is
-    /// the unit: an identical re-open is a no-op, a stale one is rebuilt.
+    /// the unit: an identical re-open is a no-op, a stale one is rebuilt from
+    /// a staging copy.
     /// </summary>
     private static LocalModelImportResult ImportModelDirectory(
         IReadOnlyList<string> files, string modelId, string modelsDir)
@@ -301,28 +313,118 @@ public static class LocalModelImport
                     Path.Combine(targetDir, Path.GetFileName(files[0])),
                     ReplacedExisting: false, FileCount: files.Count);
 
-            Directory.Delete(targetDir, recursive: true);
             replacedExisting = true;
         }
 
-        Directory.CreateDirectory(targetDir);
-        var anyCopied = false;
-        foreach (var file in files)
+        // Stage the whole set beside the target and swap the directory in only
+        // once every file has landed: a link/copy that fails part-way must
+        // leave the previous import intact, not a half-rebuilt directory.
+        var stagingDir = NewOwnedSiblingPath(modelsDir, StagingPrefix);
+        try
         {
-            var target = Path.Combine(targetDir, Path.GetFileName(file));
-            anyCopied |= !LinkOrCopy(file, target, targetDir);
-        }
+            Directory.CreateDirectory(stagingDir);
+            var anyCopied = false;
+            foreach (var file in files)
+            {
+                var target = Path.Combine(stagingDir, Path.GetFileName(file));
+                anyCopied |= !LinkOrCopy(file, target, stagingDir);
+            }
 
-        return new LocalModelImportResult(
-            anyCopied ? LocalModelImportOutcome.Copied : LocalModelImportOutcome.Linked,
-            modelId, Path.Combine(targetDir, Path.GetFileName(files[0])),
-            replacedExisting, FileCount: files.Count);
+            if (replacedExisting)
+            {
+                // Take the old import's name away by RENAMING it to a backup
+                // sibling first — never by deleting it: a recursive delete of
+                // a directory holding a locked file destroys the old import
+                // part-way, and a rename failure after that would leave the
+                // user with nothing at all. A rename either fully succeeds or
+                // fully fails.
+                var backupDir = NewOwnedSiblingPath(modelsDir, BackupPrefix);
+                Directory.Move(targetDir, backupDir);
+                try
+                {
+                    Directory.Move(stagingDir, targetDir);
+                }
+                catch
+                {
+                    // The replacement never landed: put the old import back
+                    // under its name before rethrowing.
+                    Directory.Move(backupDir, targetDir);
+                    throw;
+                }
+                // The replacement is live — only now is the old import dead
+                // weight (best effort: a locked leftover is just that).
+                TryDeleteDirectory(backupDir);
+            }
+            else
+            {
+                Directory.Move(stagingDir, targetDir);
+            }
+
+            return new LocalModelImportResult(
+                anyCopied ? LocalModelImportOutcome.Copied : LocalModelImportOutcome.Linked,
+                modelId, Path.Combine(targetDir, Path.GetFileName(files[0])),
+                replacedExisting, FileCount: files.Count);
+        }
+        catch
+        {
+            // Only the staging directory this call created — never another
+            // operation's staging, never an import that merely looks like one.
+            TryDeleteDirectory(stagingDir);
+            throw;
+        }
     }
 
     private static bool DirectoryHasFile(string targetDir, string sourcePath)
     {
         var target = Path.Combine(targetDir, Path.GetFileName(sourcePath));
         return File.Exists(target) && IsSameContent(sourcePath, target);
+    }
+
+    /// <summary>
+    /// The prefix of the short sibling name an import stages itself under
+    /// before taking the old import's place — beside the target, so the swap
+    /// is a same-volume rename and any failure up to it leaves the old import
+    /// untouched. SHORT and never the target name plus a suffix: a valid NTFS
+    /// filename of 208-255 characters has no room left for a staging suffix,
+    /// and exceeding the 255-character component limit would make staging
+    /// itself fail.
+    /// </summary>
+    private const string StagingPrefix = ".import-staging-";
+
+    /// <summary>
+    /// The prefix of the sibling name an old directory import is renamed to
+    /// while its replacement is published; deleted only after the publish
+    /// succeeded.
+    /// </summary>
+    private const string BackupPrefix = ".import-backup-";
+
+    /// <summary>
+    /// A staging (or backup) path this operation owns: a short sibling under
+    /// <paramref name="modelsDir"/> (<c>.import-staging-&lt;8 random hex&gt;</c>
+    /// / <c>.import-backup-&lt;8 random hex&gt;</c>) that nothing else holds.
+    /// Two concurrent imports can never share (or delete) each other's
+    /// staging, and — since the operation cleans up only the exact path it
+    /// created — a leftover from an aborted run or a model id that merely
+    /// looks like staging is never touched.
+    /// </summary>
+    private static string NewOwnedSiblingPath(string modelsDir, string prefix)
+    {
+        while (true)
+        {
+            var path = Path.Combine(modelsDir, prefix + Guid.NewGuid().ToString("N")[..8]);
+            if (!File.Exists(path) && !Directory.Exists(path))
+                return path;
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { File.Delete(path); } catch { /* best effort: this operation's own staging */ }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try { Directory.Delete(path, recursive: true); } catch { /* best effort: this operation's own staging */ }
     }
 
     /// <summary>
@@ -351,7 +453,10 @@ public static class LocalModelImport
             throw new IOException(
                 $"Not enough space on the models drive " +
                 $"({freeBytes / 1_073_741_824.0:F1} GiB free, {needed / 1_073_741_824.0:F1} GiB needed)");
-        File.Copy(sourcePath, targetPath, overwrite: true);
+        // Never overwrite: the target is this operation's own fresh staging
+        // path, and clobbering anything already there would destroy another
+        // operation's staging.
+        File.Copy(sourcePath, targetPath, overwrite: false);
         return false;
     }
 
