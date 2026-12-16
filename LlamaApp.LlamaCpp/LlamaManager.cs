@@ -341,6 +341,36 @@ public sealed class LlamaManager
     }
 
     /// <summary>
+    /// How (or whether) a server-listed model can be deleted. The router's
+    /// <c>DELETE /models</c> removes only models whose reported
+    /// <c>source</c> is the cache: the models-preset merge rewrites a cached
+    /// model's source to <c>preset</c> (see
+    /// <see cref="GetModelDeleteKind(ServerModel)"/>), and a preset reload
+    /// alone never fixes the label — upstream re-derives <c>source</c> only
+    /// for spawned entries and keeps the stale label on the rest. A
+    /// preset-masked cache model is therefore deleted through the
+    /// prune-and-restart flow (prune its preset sections, restart the
+    /// app-managed server so its first load rebuilds the router's source map
+    /// from the pruned INI, then <c>DELETE /models</c>) — or kept entirely.
+    /// </summary>
+    public enum ModelDeleteKind
+    {
+        /// <summary>Router-owned cache model — <c>DELETE /models</c> removes it.</summary>
+        ServerCache,
+        /// <summary>A cache model the preset merge relabeled <c>preset</c>:
+        /// prune its preset sections and restart the app-managed server so the
+        /// router's first load reclassifies it as plain cache — then
+        /// <c>DELETE /models</c> removes it.</summary>
+        CacheWithPreset,
+        /// <summary>An app-managed import in <see cref="ManagedModelsDir"/>:
+        /// delete the file directly.</summary>
+        ManagedLocal,
+        /// <summary>Not ours to delete (enrolled folder, user override
+        /// section, or no file the app owns).</summary>
+        NotDeletable,
+    }
+
+    /// <summary>
     /// Default port the local llama server listens on when the user hasn't
     /// configured one (mirrored by <c>Settings.ServerPort</c> in the app project).
     /// </summary>
@@ -2485,6 +2515,9 @@ public sealed class LlamaManager
             // reliably report a path). Reference-swapped for readers.
             _enrolledModelPaths = enrolled.ToDictionary(
                 m => m.Name, m => m.ModelPath, StringComparer.OrdinalIgnoreCase);
+            // Delete eligibility derives from enrollment (an enrolled id is
+            // never deletable) — bump the version rows re-classify against.
+            Interlocked.Increment(ref _deleteEligibilityVersion);
 
             // Don't render preset sections for models whose files no longer exist:
             // a ctx / spec-type entry outlives its model (deleted in Explorer, a
@@ -2518,6 +2551,9 @@ public sealed class LlamaManager
                 var mergedGeneration = _overrides.Generation;
                 File.WriteAllText(ContextPresetPath, merged);
                 Interlocked.Exchange(ref _writtenOverridesGeneration, mergedGeneration);
+                // This write re-read the user's override file — a new or
+                // dropped override section flips delete eligibility too.
+                Interlocked.Increment(ref _deleteEligibilityVersion);
                 presetPath = ContextPresetPath;
             }
             catch (Exception ex)
@@ -4361,7 +4397,14 @@ public sealed class LlamaManager
             using var resp = await _http.DeleteAsync(url, budget.Token);
             if (!resp.IsSuccessStatusCode)
             {
-                Log.Warn($"server rejected model delete ({(int)resp.StatusCode})");
+                // Best-effort: the refusal body names the reason (e.g. "not
+                // removable (not from cache)") — carry it into the log.
+                string? body = null;
+                try { body = await resp.Content.ReadAsStringAsync(budget.Token); }
+                catch { /* the status code alone still identifies the refusal */ }
+                Log.Warn(string.IsNullOrWhiteSpace(body)
+                    ? $"server rejected model delete ({(int)resp.StatusCode})"
+                    : $"server rejected model delete ({(int)resp.StatusCode}): {body.Trim()}");
             }
             return resp.IsSuccessStatusCode;
         }
@@ -4379,6 +4422,46 @@ public sealed class LlamaManager
             Log.Error(ex, "model delete request threw");
             return false;
         }
+    }
+
+    /// <summary>
+    /// <see cref="DeleteModelAsync(IModel, CancellationToken)"/> bound to the
+    /// server identity the delete flow verified against: the
+    /// <see cref="ServerIdentityRevision"/> the verification captured. A
+    /// stop, crash or replacement racing the verification advances the
+    /// epoch, and the DELETE would otherwise land against a server that
+    /// never confirmed the model as its own removable entry. A zero revision
+    /// skips the binding (callers that verify nothing). Returns
+    /// <c>false</c> without touching the server when the identity moved.
+    /// </summary>
+    public Task<bool> DeleteModelAsync(
+        IModel model, long expectedIdentityRevision, CancellationToken cancel = default)
+    {
+        // The dispatch is bound to the identity that answered the
+        // verification: the revision must still be the live one AND the
+        // server still the app-managed one the verification confirmed — a
+        // stop, crash or replacement in between means this DELETE would land
+        // against a server that never confirmed the model as its own
+        // removable entry.
+        if (expectedIdentityRevision != 0 &&
+            (ServerIdentityRevision != expectedIdentityRevision || !IsAppManagedServerRunning()))
+        {
+            Log.Warn("server identity changed before delete");
+            return Task.FromResult(false);
+        }
+        return DeleteModelAsync(model, cancel);
+    }
+
+    /// <summary>
+    /// The server-identity epoch: advanced on every stop, adoption and
+    /// retirement of the managed server. A delete flow captures it when its
+    /// verification succeeds and binds the DELETE to it (see
+    /// <see cref="DeleteModelAsync(IModel, long, CancellationToken)"/>), so a
+    /// server swapped under the flow cannot be DELETEd against.
+    /// </summary>
+    public long ServerIdentityRevision
+    {
+        get { lock (_tailGate) return _serverIdentityRevision; }
     }
 
     /// <summary>
@@ -4443,6 +4526,22 @@ public sealed class LlamaManager
     /// </summary>
     public async Task<IReadOnlyList<ServerModel>> GetModelsAsync(CancellationToken cancel = default)
         => await FetchModelsAsync(reload: false, cancel) ?? [];
+
+    /// <summary>
+    /// <see cref="GetModelsAsync"/> with the failure-vs-empty distinction kept
+    /// visible: <c>null</c> means no fresh answer exists — the server isn't
+    /// running, the request failed, or the body was unparseable — and nothing
+    /// may be concluded from it; a list, possibly empty, is a valid answer
+    /// from a living server. Callers whose next step must not run on a failed
+    /// discovery (the delete flow's restart gate) use this instead of the
+    /// empty-list-on-anything contract.
+    /// </summary>
+    public async Task<IReadOnlyList<ServerModel>?> TryGetModelsAsync(CancellationToken cancel = default)
+    {
+        if (ServerStatus != ServerState.Running)
+            return null;
+        return await FetchModelsAsync(reload: false, cancel);
+    }
 
     /// <summary>
     /// <see cref="GetModelsAsync"/>, but first tells the router to rescan its
@@ -4697,6 +4796,241 @@ public sealed class LlamaManager
     }
 
     /// <summary>
+    /// Decides how (or whether) a server-listed model can be deleted. Pure —
+    /// the row's server truth plus local facts about where its file lives,
+    /// injectable for tests. Order matters: the ownership vetoes first (an
+    /// enrolled file or a user override section is the user's, whatever the
+    /// server's <c>can_remove</c> says), then the server's own verdict, then
+    /// the file's home — given by the server-reported <c>source</c> — picks
+    /// the deletion path.
+    /// </summary>
+    /// <param name="canRemove">The server's <c>can_remove</c> verdict.</param>
+    /// <param name="source">The server-reported source (<c>cache</c>,
+    /// <c>preset</c>, <c>models_dir</c>, …).</param>
+    /// <param name="resolvedPath">The model's on-disk file, when resolvable.</param>
+    /// <param name="isEnrolled">Whether the id comes from an enrolled folder.</param>
+    /// <param name="hasUserOverrideSection">Whether the user wrote an override
+    /// section for this id.</param>
+    /// <param name="cacheRoots">The cache roots a downloaded model may live under.</param>
+    /// <param name="managedDir">The app-owned managed models dir.</param>
+    /// <param name="appManagedServer">Whether the server the delete would run
+    /// against is the app's own — the prune-and-restart flow restarts it, and
+    /// the app never restarts a server it did not launch; and only an
+    /// app-launched server's models-dir entries are the app's to remove
+    /// directly.</param>
+    internal static ModelDeleteKind ClassifyModelDelete(
+        bool canRemove,
+        string? source,
+        string? resolvedPath,
+        bool isEnrolled,
+        bool hasUserOverrideSection,
+        IReadOnlyList<string> cacheRoots,
+        string managedDir,
+        bool appManagedServer)
+    {
+        // Ownership vetoes first: an enrolled file or a user override section
+        // is the user's — never deleted, even where the server would allow it.
+        if (isEnrolled || hasUserOverrideSection) return ModelDeleteKind.NotDeletable;
+
+        // The server's own verdict: DELETE /models removes exactly the models
+        // it reports as cache-sourced. (can_remove with a non-cache source is
+        // a spawned preset entry — its file is not the router's to delete.)
+        if (canRemove && (string.IsNullOrEmpty(source) ||
+            string.Equals(source, "cache", StringComparison.OrdinalIgnoreCase)))
+            return ModelDeleteKind.ServerCache;
+
+        if (string.IsNullOrWhiteSpace(resolvedPath)) return ModelDeleteKind.NotDeletable;
+
+        // A models-dir import goes as a direct file delete — but only against
+        // a server the app itself launched and only when the file really sits
+        // in the app-owned managed dir: an adopted server's models-dir entries
+        // are its own, whatever file the row happens to resolve to. Strict
+        // ownership (see IsOwnedManagedEntry): the managed root itself and
+        // anything reached through a junction are never the app's entries.
+        if (string.Equals(source, "models_dir", StringComparison.OrdinalIgnoreCase))
+            return appManagedServer && IsOwnedManagedEntry(managedDir, resolvedPath)
+                ? ModelDeleteKind.ManagedLocal
+                : ModelDeleteKind.NotDeletable;
+
+        // A preset-masked cache entry (the merge relabeled a cached model):
+        // deletable through the prune-and-restart flow only when the app owns
+        // the server (that flow restarts it) and the file sits in a cache root
+        // the app manages.
+        if (string.Equals(source, "preset", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!appManagedServer) return ModelDeleteKind.NotDeletable;
+            return cacheRoots.Any(r => !string.IsNullOrWhiteSpace(r) &&
+                    ModelFileLocator.IsUnder(r, resolvedPath))
+                ? ModelDeleteKind.CacheWithPreset
+                : ModelDeleteKind.NotDeletable;
+        }
+
+        return ModelDeleteKind.NotDeletable;
+    }
+
+    /// <summary>
+    /// Classifies a server-listed model for the rows' delete affordance. The
+    /// router reports <c>can_remove</c> only for cache-sourced models, but the
+    /// models-preset merge overwrites a cached model's source to
+    /// <c>preset</c> — so a model the router refuses to delete may still be a
+    /// cache file this app owns and can delete through the prune-and-restart
+    /// flow. Enrolled files and models with a user override section are never
+    /// deleted.
+    /// </summary>
+    public ModelDeleteKind GetModelDeleteKind(ServerModel sm)
+        => GetModelDeleteKind(sm.Id, sm.CanRemove, sm.Source, sm.Path);
+
+    /// <summary>
+    /// <see cref="GetModelDeleteKind(ServerModel)"/> with the row's server
+    /// facts passed in — the delete flow re-classifies from the row's own
+    /// <c>can_remove</c>/<c>source</c>, whose flags may have moved under the
+    /// live row since it was built.
+    /// </summary>
+    public ModelDeleteKind GetModelDeleteKind(
+        string serverModelId, bool canRemove, string? source, string? reportedPath)
+    {
+        if (string.IsNullOrWhiteSpace(serverModelId)) return ModelDeleteKind.NotDeletable;
+
+        var isEnrolled = _enrolledModelPaths.ContainsKey(serverModelId);
+        var hasUserOverride = _overrides.HasActiveSection(serverModelId);
+        // A model we must not touch resolves to no path at all — the
+        // classification then lands on NotDeletable whatever the roots say.
+        var path = (isEnrolled || hasUserOverride) ? null : (reportedPath ?? FindModelFilePath(serverModelId));
+
+        var roots = new List<string>();
+        if (!string.IsNullOrWhiteSpace(CacheDirectory)) roots.Add(CacheDirectory);
+        roots.AddRange(ModelFileLocator.DefaultCacheRoots());
+        var appManagedServer = IsAppManagedServerRunning();
+        var kind = ClassifyModelDelete(canRemove, source, path, isEnrolled, hasUserOverride,
+            roots, ManagedModelsDir, appManagedServer);
+        // The classification must agree with what the managed delete would
+        // actually act on (see IsOwnedManagedModelPath): a models-dir report
+        // naming no owned entry of this id's import unit — the {id} directory
+        // itself, a stale path whose entry is gone while a sibling replacement
+        // remains, an arbitrary existing file — is refused by
+        // DeleteManagedModelFile, so the row must not offer a doomed Delete.
+        if (kind == ModelDeleteKind.ManagedLocal &&
+            !IsOwnedManagedModelPath(ManagedModelsDir, serverModelId, path!))
+            kind = ModelDeleteKind.NotDeletable;
+        // The pathless ghost's route: an import fixture whose files are no
+        // real GGUF resolves to nothing (see FindModelFilePath) and so misses
+        // the models-dir rule above entirely — yet its id-shaped artifact IS
+        // the row's source, and removing it is the only way the row stops
+        // coming back on every rescan. An id the ownership vetoes above made
+        // pathless (enrolled / user override) keeps its veto here.
+        if (kind == ModelDeleteKind.NotDeletable && string.IsNullOrWhiteSpace(path) &&
+            !isEnrolled && !hasUserOverride &&
+            string.Equals(source, "models_dir", StringComparison.OrdinalIgnoreCase) &&
+            appManagedServer && HasManagedModelArtifact(serverModelId, ManagedModelsDir))
+            kind = ModelDeleteKind.ManagedLocal;
+        // The CacheWithPreset flow restarts the server to rebuild the router's
+        // source map — a restart would unload every other loaded model and
+        // orphan their downloads. While anything else is busy the row is
+        // simply not deletable; it turns deletable again on a later sync.
+        return kind == ModelDeleteKind.CacheWithPreset && IsServerBusyForDelete(serverModelId)
+            ? ModelDeleteKind.NotDeletable
+            : kind;
+    }
+
+    /// <summary>
+    /// Whether the server currently has work the delete flows must not
+    /// disturb: any model other than <paramref name="serverModelId"/> is
+    /// loaded, loading or downloading in the latest snapshot. This is the
+    /// gate on the <see cref="ModelDeleteKind.CacheWithPreset"/>
+    /// prune-and-restart flow — its restart would unload the unrelated model
+    /// and orphan its download.
+    /// </summary>
+    public bool IsServerBusyForDelete(string serverModelId) =>
+        LastModelsSnapshot.Any(m =>
+            !string.Equals(m.Id, serverModelId, StringComparison.OrdinalIgnoreCase) &&
+            (m.IsLoaded || m.IsLoading || m.IsDownloading));
+
+    /// <summary>
+    /// The verdict <see cref="IsModelRemovableAsync"/> returns, with the
+    /// server identity the verdict was observed under: the
+    /// <see cref="ServerIdentityRevision"/> captured before the verification's
+    /// first request. The delete dispatch binds to that revision (see
+    /// <see cref="DeleteModelAsync(IModel, long, CancellationToken)"/>), so
+    /// the DELETE is only ever sent to the server that answered the
+    /// verification.
+    /// </summary>
+    public sealed record ModelRemovalCheck(bool Removable, long IdentityRevision);
+
+    /// <summary>
+    /// Re-verifies, against a fresh <c>GET /models</c>, that the router still
+    /// reports <paramref name="serverModelId"/> as its own removable cache
+    /// entry — the ownership/identity check a delete flow runs right before
+    /// it sends <c>DELETE /models</c>. A restart in between can have adopted a
+    /// replacement server (or any <c>/health</c> responder) whose verdict on
+    /// the model differs from the one the flow planned against, so the
+    /// restart's success alone proves nothing: only an entry the current
+    /// app-managed server lists with <c>can_remove=true</c> — and only while
+    /// it is idle: a loaded, loading or downloading model is never deleted
+    /// under its driver's feet — may be DELETEd.
+    /// </summary>
+    public async Task<ModelRemovalCheck> IsModelRemovableAsync(string serverModelId, CancellationToken cancel = default)
+    {
+        // The identity is captured BEFORE the first request and carried with
+        // the verdict: the DELETE dispatch binds to exactly the server whose
+        // answers this verification read (see ModelRemovalCheck), so a
+        // replacement arriving mid-verification can never lend its revision
+        // to an old response.
+        var revision = ServerIdentityRevision;
+
+        // One GET is not enough right after a restart: the router may not
+        // have discovered its models yet (the startup path itself retries an
+        // empty /models), and "not listed yet" must never be mistaken for
+        // "not removable". Poll for up to 5s under a TOTAL deadline — not a
+        // per-request budget — so slow or failing requests cannot stretch the
+        // verification past the limit the flow advertises. A failed fetch is
+        // no answer at all (TryGetModelsAsync folds it to null): it neither
+        // concludes "removable" nor "not removable" — only a fresh successful
+        // list that still reports the target does.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        for (;;)
+        {
+            var models = await TryGetModelsAsync(deadline.Token);
+            if (models is not null)
+            {
+                var found = models.FirstOrDefault(m =>
+                    string.Equals(m.Id, serverModelId, StringComparison.OrdinalIgnoreCase));
+                if (found is not null)
+                    return new ModelRemovalCheck(
+                        found is { CanRemove: true } &&
+                        !found.IsLoaded && !found.IsLoading && !found.IsDownloading &&
+                        IsAppManagedServerRunning() &&
+                        ServerIdentityRevision == revision,
+                        revision);
+            }
+            if (deadline.IsCancellationRequested) return new(false, revision);
+            try { await Task.Delay(500, deadline.Token); }
+            catch (OperationCanceledException) { return new(false, revision); }
+        }
+    }
+
+    /// <summary>
+    /// Whether the server the delete would run against is the app's own: the
+    /// prune-and-restart flow (see <see cref="ModelDeleteKind.CacheWithPreset"/>)
+    /// restarts it to rebuild the router's source map — only ever done to a
+    /// server the app launched (an external server's launch flags are the
+    /// user's own).
+    /// </summary>
+    public bool IsAppManagedServerRunning() =>
+        IdentityProcessAlive(out _) == true || ReadLiveManagedPid(PidFilePath) is not null;
+
+    /// <summary>
+    /// Bumped whenever the local facts delete eligibility derives from move —
+    /// a model folder enrolls or un-enrolls, or a user override section is
+    /// added or dropped. Rows cache their classification and re-classify
+    /// against this version (the row's SyncServerDeleteState).
+    /// </summary>
+    private long _deleteEligibilityVersion;
+
+    /// <summary>See <see cref="_deleteEligibilityVersion"/>.</summary>
+    public long DeleteEligibilityVersion => Interlocked.Read(ref _deleteEligibilityVersion);
+
+    /// <summary>
     /// Removes a leftover artifact from the app-owned managed models dir:
     /// the zombie behind rows the server lists but that can never load — a
     /// directory-import fixture whose <c>{id}/model.gguf</c> files are not
@@ -4717,19 +5051,25 @@ public sealed class LlamaManager
     internal static bool RemoveManagedModelArtifact(string serverModelId, string managedDir)
     {
         // The id names an entry INSIDE the managed dir — never trust it into
-        // a path: no separators, no traversal, no wildcards/quotes/control.
-        if (string.IsNullOrWhiteSpace(serverModelId) ||
-            serverModelId is "." or ".." ||
-            serverModelId.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) >= 0 ||
-            serverModelId.Any(char.IsControl))
+        // a path (see IsSafeManagedEntryName: no separators, no traversal, no
+        // wildcards/quotes/control).
+        if (!IsSafeManagedEntryName(serverModelId))
             return false;
 
-        var folder = Path.Combine(managedDir, serverModelId);
+        // File-first, matching FindModelFilePath's pick: when both a direct
+        // {id}.gguf and an {id}/ directory exist, the resolver names the file
+        // — the cleanup must remove what the row resolves to.
         var direct = Path.Combine(managedDir, serverModelId + ".gguf");
-        var target = Directory.Exists(folder) ? folder
-            : File.Exists(direct) ? direct
+        var folder = Path.Combine(managedDir, serverModelId);
+        var target = File.Exists(direct) ? direct
+            : Directory.Exists(folder) ? folder
             : null;
-        if (target is null || !ModelFileLocator.IsUnder(managedDir, target))
+        // Ownership gate: strictly beneath the managed dir and reached
+        // without crossing a reparse point (see IsOwnedManagedEntry) — a
+        // junctioned managed root (or a junctioned {id} directory with user
+        // files but no valid GGUF) would make the recursive delete remove
+        // files this cleanup does not own.
+        if (target is null || !IsOwnedManagedEntry(managedDir, target))
             return false;
 
         // Real GGUF content means it is a model, not an artifact — never
@@ -4750,6 +5090,276 @@ public sealed class LlamaManager
         catch (Exception ex)
         {
             Log.Warn(ex, "could not remove leftover model artifact: " + target);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="serverModelId"/> still has a leftover artifact
+    /// in the app-owned managed models dir — exactly the entry
+    /// <see cref="RemoveManagedModelArtifact(string)"/> would remove: the
+    /// id-shaped file or directory exists and holds no real GGUF content (an
+    /// import fixture or <c>.gguf</c>-named stub). Such a fixture resolves to
+    /// no file at all (see <see cref="FindModelFilePath(string)"/>), so the
+    /// artifact itself is the only proof the listed row is the app's to
+    /// remove — the classification probe behind the pathless ghost row.
+    /// </summary>
+    internal static bool HasManagedModelArtifact(string serverModelId, string managedDir)
+    {
+        // Same gates as RemoveManagedModelArtifact: a true here must leave the
+        // artifact removable by it afterwards.
+        if (!IsSafeManagedEntryName(serverModelId))
+            return false;
+
+        // File-first, matching FindModelFilePath's pick: when both a direct
+        // {id}.gguf and an {id}/ directory exist, the resolver names the file.
+        var direct = Path.Combine(managedDir, serverModelId + ".gguf");
+        var folder = Path.Combine(managedDir, serverModelId);
+        var target = File.Exists(direct) ? direct
+            : Directory.Exists(folder) ? folder
+            : null;
+        if (target is null || !IsOwnedManagedEntry(managedDir, target))
+            return false;
+
+        IEnumerable<string> ggufs = Directory.Exists(target)
+            ? Directory.EnumerateFiles(target, "*.gguf", SearchOption.AllDirectories)
+            : [target];
+        return !ggufs.Any(Common.GgufFile.HasGgufMagic);
+    }
+
+    /// <summary>
+    /// True when <paramref name="id"/> is safe to use as an entry name inside
+    /// the managed models dir: non-blank, no traversal ("." / ".."), no path
+    /// separators or Windows-reserved punctuation, no control characters.
+    /// </summary>
+    internal static bool IsSafeManagedEntryName(string? id) =>
+        !string.IsNullOrWhiteSpace(id) &&
+        id is not "." and not ".." &&
+        id.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) < 0 &&
+        !id.Any(char.IsControl);
+
+    /// <summary>
+    /// True when <paramref name="resolvedPath"/> names a strictly-owned
+    /// entry of the app-owned managed models dir: strictly beneath it (the
+    /// managed dir itself is never an entry) and reached without crossing a
+    /// reparse point — neither the managed dir (a junctioned managed root
+    /// makes every "contained" path resolve outside) nor the target or
+    /// anything between it and the managed dir (a junctioned <c>{id}</c>
+    /// would make a delete follow the link and remove the ORIGINAL files).
+    /// Lexical containment (see <see cref="ModelFileLocator.IsUnder"/>)
+    /// accepts both the root and junction-traversed paths; this is the
+    /// ownership gate the models-dir classification and the managed delete
+    /// share. A path that does not exist (classification probes) is fine —
+    /// only an actual reparse point, or an entry that cannot be inspected,
+    /// vetoes.
+    /// </summary>
+    internal static bool IsOwnedManagedEntry(string managedDir, string resolvedPath)
+    {
+        if (string.IsNullOrWhiteSpace(managedDir) || string.IsNullOrWhiteSpace(resolvedPath))
+            return false;
+
+        string root, path;
+        try
+        {
+            root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(managedDir));
+            path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(resolvedPath));
+        }
+        catch
+        {
+            return false;
+        }
+
+        // Strictly beneath: the managed dir itself is never an entry.
+        if (string.Equals(path, root, StringComparison.OrdinalIgnoreCase) ||
+            !ModelFileLocator.IsUnder(root, path))
+            return false;
+
+        // The managed dir boundary is part of the check, then the target and
+        // every ancestor up to — excluding — the managed dir. The walk must
+        // terminate AT the managed dir — running past it means the path never
+        // reached the boundary lexically.
+        if (IsReparsePoint(root)) return false;
+        string? current = path;
+        while (current is not null &&
+               !string.Equals(current, root, StringComparison.OrdinalIgnoreCase))
+        {
+            if (IsReparsePoint(current)) return false;
+            current = Path.GetDirectoryName(current);
+        }
+        return current is not null;
+    }
+
+    /// <summary>
+    /// Whether the entry at <paramref name="path"/> is a reparse point
+    /// (junction/symlink). A missing entry is not one; anything that prevents
+    /// the check is treated as one — never delete through something that
+    /// cannot be verified.
+    /// </summary>
+    private static bool IsReparsePoint(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        catch { return true; }
+    }
+
+    /// <summary>
+    /// Full-path, case-insensitive path equality (false when either path
+    /// does not resolve).
+    /// </summary>
+    private static bool IsSamePath(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+        try
+        {
+            return string.Equals(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="resolvedPath"/> is a path the managed delete
+    /// (see <see cref="DeleteManagedModelFile(string, string?)"/>) would act
+    /// on for this id: the direct <c>{id}.gguf</c> still on disk, or a live
+    /// file inside the <c>{id}/</c> import unit (whose whole unit then goes).
+    /// The classification-side counterpart of that selection — a report
+    /// naming no owned entry (the <c>{id}</c> directory itself, a stale path
+    /// whose entry is gone while a sibling replacement remains, an arbitrary
+    /// existing file) is refused by the delete and must never classify as
+    /// <see cref="ModelDeleteKind.ManagedLocal"/>.
+    /// </summary>
+    internal static bool IsOwnedManagedModelPath(string managedDir, string serverModelId, string resolvedPath)
+    {
+        if (!IsSafeManagedEntryName(serverModelId)) return false;
+        var direct = Path.Combine(managedDir, serverModelId + ".gguf");
+        var folder = Path.Combine(managedDir, serverModelId);
+        if (IsSamePath(resolvedPath, direct) && File.Exists(direct))
+            return IsOwnedManagedEntry(managedDir, direct);
+        if (ModelFileLocator.IsUnder(folder, resolvedPath) && File.Exists(resolvedPath) &&
+            Directory.Exists(folder))
+            return IsOwnedManagedEntry(managedDir, folder);
+        return false;
+    }
+
+    /// <summary>
+    /// Deletes a model's file from the app-owned managed models dir — the
+    /// local-delete path for app-managed imports the router's DELETE never
+    /// accepts (<c>source=models_dir</c>). Only strictly-OWNED entries go:
+    /// the direct <c>{id}.gguf</c> or the whole <c>{id}</c> directory of a
+    /// multi-file import (the same order <see cref="FindModelFilePath(string)"/>
+    /// resolves in). The server-reported path only SELECTS between those two
+    /// when it names one of them — a report naming a live FILE inside the
+    /// <c>{id}</c> directory (a shard, a sidecar) deletes the whole import
+    /// unit; a report naming the directory ITSELF selects nothing and is
+    /// refused. Nothing else: inside the managed dir a report that is stale
+    /// (its entry gone while a sibling replacement remains) or names no owned
+    /// entry is refused outright, never falling back to a different entry on
+    /// its behalf. Refuses unsafe ids, the managed dir itself (a report
+    /// naming it is refused outright), and any target reached through a
+    /// reparse point (an <c>{id}</c> junction pointing outside would otherwise
+    /// make the delete follow the link and remove the original files).
+    /// </summary>
+    public bool DeleteManagedModelFile(string serverModelId, string? reportedPath = null)
+        => DeleteManagedModelFile(serverModelId, ManagedModelsDir, reportedPath);
+
+    /// <summary>
+    /// <see cref="DeleteManagedModelFile(string, string?)"/> with the managed
+    /// dir injectable — internal so tests can drive it against temp
+    /// directories.
+    /// </summary>
+    internal static bool DeleteManagedModelFile(
+        string serverModelId, string managedDir, string? reportedPath = null)
+    {
+        // The id names an entry INSIDE the managed dir — never trust it into
+        // a path (see IsSafeManagedEntryName: no separators, no traversal, no
+        // wildcards/quotes/control).
+        if (!IsSafeManagedEntryName(serverModelId))
+            return false;
+
+        // The only two entries this id owns. File-first, matching
+        // FindModelFilePath's pick: when both a direct {id}.gguf and an {id}/
+        // directory exist, the row resolves to the file — deleting the
+        // directory instead would leave the model behind.
+        var direct = Path.Combine(managedDir, serverModelId + ".gguf");
+        var folder = Path.Combine(managedDir, serverModelId);
+
+        // The reported path selects one of the two owned entries — nothing
+        // else. The server may report anything: containment-checked first. A
+        // path inside the {id}/ import unit is the unit as a whole going
+        // away (multi-file imports keep their shards and sidecars together);
+        // any other report is ignored and the id-shaped entries decide.
+        string? target = null;
+        if (!string.IsNullOrWhiteSpace(reportedPath))
+        {
+            // A report naming the managed dir itself is not an owned entry —
+            // and it must never become the recursive delete of the whole
+            // managed dir (the original containment bug, where IsUnder's
+            // acceptance of equality let the root through). Refuse outright:
+            // a report this broken does not get to pick another target
+            // either.
+            if (IsSamePath(reportedPath, managedDir))
+            {
+                Log.Warn("refusing to delete the managed dir itself: " + reportedPath);
+                return false;
+            }
+
+            if (ModelFileLocator.IsUnder(managedDir, reportedPath))
+            {
+                // Inside the managed dir a report selects only the entry it
+                // still names: the direct {id}.gguf, or — for a live FILE
+                // inside the {id}/ import unit (a shard, a sidecar) — the
+                // whole unit (multi-file imports keep their parts together).
+                // A report naming the unit's directory itself selects
+                // nothing. Never a fallback to a different entry on a
+                // report's behalf: a STALE report (its entry gone while a
+                // sibling replacement remains — model/old.gguf reported with
+                // only model/new.gguf on disk) and an arbitrary existing path
+                // that names no owned entry are both refused.
+                if (IsSamePath(reportedPath, direct) && File.Exists(direct))
+                    target = direct;
+                else if (ModelFileLocator.IsUnder(folder, reportedPath) &&
+                         File.Exists(reportedPath) && Directory.Exists(folder))
+                    target = folder;
+                else
+                {
+                    Log.Warn("ignoring managed delete report that names no live owned entry: " + reportedPath);
+                    return false;
+                }
+            }
+            // else: a report outside the managed dir names nothing this id
+            // owns — the id-shaped artifacts decide below.
+        }
+
+        // No usable report? The id-shaped artifacts, file first.
+        target ??= File.Exists(direct) ? direct
+            : Directory.Exists(folder) ? folder
+            : null;
+
+        // Ownership gate: strictly beneath the managed dir and reached
+        // without crossing a reparse point (see IsOwnedManagedEntry) — a {id}
+        // junction (or any directory between it and the managed dir) pointing
+        // outside would make Directory.Delete/File.Delete follow the link and
+        // remove the ORIGINAL files.
+        if (target is null) return false;
+        if (!IsOwnedManagedEntry(managedDir, target))
+        {
+            Log.Warn("refusing to delete managed model outside the app-owned entries: " + target);
+            return false;
+        }
+
+        try
+        {
+            if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
+            else File.Delete(target);
+            Log.Info($"removed managed model file: {target}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn(ex, "could not remove managed model file: " + target);
             return false;
         }
     }

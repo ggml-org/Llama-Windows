@@ -29,6 +29,9 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
     private bool _isLoaded;
     private bool _loadFailed;
     private ImageSource? _logo;
+    private bool _canRemove = true;
+    private string? _source;
+    private bool _deleteAvailable = true;
 
     /// <summary>Display label (e.g. "GPT-OSS 20B (mxfp4)").</summary>
     public string Name { get; set; } = "";
@@ -270,6 +273,87 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
     public bool Downloadable { get; set; }
     public string? Brand { get; set; }
 
+    /// <summary>
+    /// The server's <c>can_remove</c> verdict — true only for cache-sourced
+    /// models <c>DELETE /models</c> accepts. The router's preset merge
+    /// relabels cached models as <c>preset</c> (where the delete must go
+    /// through the prune-and-restart flow instead), so this can flip under a
+    /// live row.
+    /// </summary>
+    public bool CanRemove
+    {
+        get => _canRemove;
+        set
+        {
+            if (_canRemove == value) return;
+            _canRemove = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>Where the server found the model (e.g. <c>cache</c>, <c>preset</c>).</summary>
+    public string? Source
+    {
+        get => _source;
+        set
+        {
+            if (_source == value) return;
+            _source = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>
+    /// Whether the row may offer deletion at all — false for models the app
+    /// must keep (enrolled folders, user override sections). Recomputed from
+    /// the manager's delete classification whenever <see cref="CanRemove"/> /
+    /// <see cref="Source"/> move or the delete-eligibility version bumps.
+    /// </summary>
+    public bool DeleteAvailable
+    {
+        get => _deleteAvailable;
+        set
+        {
+            if (_deleteAvailable == value) return;
+            _deleteAvailable = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(DeleteVisible));
+        }
+    }
+
+    /// <summary>
+    /// The manager's delete-eligibility version (LlamaManager.DeleteEligibilityVersion)
+    /// this row's <see cref="DeleteAvailable"/> was last computed against.
+    /// Classification also depends on local facts (folder enrollment, user
+    /// override sections) that move without the server flags — the sync
+    /// re-classifies when this version lags. Plain bookkeeping: never notifies.
+    /// </summary>
+    internal long DeleteEligibilityVersion { get; set; } = -1;
+
+    /// <summary>
+    /// Whether the manager withheld this row's delete because the server is
+    /// busy with other models (LlamaManager.IsServerBusyForDelete): the
+    /// preset-masked delete restarts the server and would unload them. The
+    /// sync re-classifies when this flips. Plain bookkeeping: never notifies.
+    /// </summary>
+    internal bool DeleteBlockedByBusyServer { get; set; }
+    /// <summary>
+    /// The <see cref="FilePath"/> this row's delete classification was last
+    /// computed against: the classification follows the file, so a path that
+    /// moves under the row (the server reports a new one, the local
+    /// resolution fills in) re-classifies on the next sync. Plain
+    /// bookkeeping: never notifies.
+    /// </summary>
+    internal string? DeleteClassifiedPath { get; set; }
+
+    /// <summary>
+    /// Whether the app-managed server owned this row's delete classification
+    /// (LlamaManager.IsAppManagedServerRunning): the classification changes
+    /// with the server's ownership (adopted vs managed), so the sync
+    /// re-classifies when this flips. Plain bookkeeping: never notifies.
+    /// </summary>
+    internal bool DeleteAppManaged { get; set; }
+
     // ---- Download progress state (drives the progress ring) ----
 
     /// <summary>True while a download is in flight; the row shows a progress ring.</summary>
@@ -283,6 +367,7 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
             _isDownloading = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(PlayGlyphVisible));
+            OnPropertyChanged(nameof(DeleteVisible));
             OnPropertyChanged(nameof(ProgressRingVisible));
             OnPropertyChanged(nameof(LoadingRingVisible));
             OnPropertyChanged(nameof(OpenGlyphVisible));
@@ -355,6 +440,7 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
             _downloadPaused = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(PlayGlyphVisible));
+            OnPropertyChanged(nameof(DeleteVisible));
             OnPropertyChanged(nameof(ResumeDownloadVisible));
             OnPropertyChanged(nameof(CancelDownloadVisible));
             OnPropertyChanged(nameof(PausedPercentTextVisible));
@@ -451,6 +537,7 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
             OnPropertyChanged();
             // A failed row swaps the play glyph for the warning + retry affordance.
             OnPropertyChanged(nameof(PlayGlyphVisible));
+            OnPropertyChanged(nameof(DeleteVisible));
             // The subtitle (headline vs. size) and the warning-dot tooltip both
             // depend on this flag.
             OnPropertyChanged(nameof(SubtitleText));
@@ -504,6 +591,7 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
             OnPropertyChanged();
             // A failed row swaps the play glyph for the warning + retry affordance.
             OnPropertyChanged(nameof(PlayGlyphVisible));
+            OnPropertyChanged(nameof(DeleteVisible));
             NotifyAccessibleNameChanged();
         }
     }
@@ -532,6 +620,7 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
             if (value) LoadingSinceUtc = DateTime.UtcNow;
             OnPropertyChanged();
             OnPropertyChanged(nameof(PlayGlyphVisible));
+            OnPropertyChanged(nameof(DeleteVisible));
             OnPropertyChanged(nameof(LoadingRingVisible));
             OnPropertyChanged(nameof(OpenGlyphVisible));
             OnPropertyChanged(nameof(IsIndeterminateLoad));
@@ -598,6 +687,7 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
             _isLoaded = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(PlayGlyphVisible));
+            OnPropertyChanged(nameof(DeleteVisible));
             OnPropertyChanged(nameof(LoadingRingVisible));
             OnPropertyChanged(nameof(OpenGlyphVisible));
             NotifyAccessibleNameChanged();
@@ -618,6 +708,13 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
     /// failed load shows the same affordance so the rejection isn't silent.
     /// </summary>
     public bool PlayGlyphVisible => !IsDownloading && !IsLoading && !IsLoaded && !DownloadFailed && !LoadFailed && !DownloadPaused;
+
+    /// <summary>
+    /// True when the row's delete affordance should be visible: the row is
+    /// idle (the play-glyph state — never mid-use) AND the model is one the
+    /// app can actually delete.
+    /// </summary>
+    public bool DeleteVisible => PlayGlyphVisible && DeleteAvailable;
 
     /// <summary>True when the download progress ring should be visible.</summary>
     public bool ProgressRingVisible => IsDownloading;
