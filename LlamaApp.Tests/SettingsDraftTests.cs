@@ -69,6 +69,7 @@ public sealed class SettingsDraftTests
             CacheTypeK = "q8_0",
             CacheTypeV = "q4_0",
             CustomServeArguments = "--threads 4",
+            AgentModeEnabled = false,
             LaunchAtStartup = true,
         };
 
@@ -85,6 +86,7 @@ public sealed class SettingsDraftTests
         Assert.Equal("q8_0", current.CacheTypeK);
         Assert.Equal("q4_0", current.CacheTypeV);
         Assert.Equal("--threads 4", current.CustomServeArguments);
+        Assert.False(current.AgentModeEnabled);
         Assert.True(current.LaunchAtStartup);
 
         // The window never edits these — a commit must leave them alone.

@@ -18,7 +18,8 @@ public static class ServeArgumentPolicy
     /// Flags the app sets itself and refuses in custom arguments. <c>--host</c>
     /// and <c>--port</c> define the reachable endpoint; <c>--api-key</c> the
     /// app-managed auth; <c>--models-preset</c> the per-model context file;
-    /// <c>--models-dir</c> the "Open With" local-models folder; the
+    /// <c>--models-dir</c> the "Open With" local-models folder; <c>--agent</c>
+    /// (and its negation/alias) the app-managed agent-mode setting; the
     /// <c>--ssl*</c> flags change the transport (and would break the
     /// loopback client's assumptions).
     ///
@@ -39,6 +40,10 @@ public static class ServeArgumentPolicy
         "--api-key-file",
         "--models-preset",
         "--models-dir",
+        "--agent",
+        "--no-agent",
+        "-ag",
+        "-no-ag",
         "--ssl",
         "--ssl-key-file",
         "--ssl-cert-file",

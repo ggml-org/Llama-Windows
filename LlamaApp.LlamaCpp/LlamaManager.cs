@@ -538,6 +538,18 @@ public sealed class LlamaManager
     public string? CustomServeArguments { get; set; }
 
     /// <summary>
+    /// Whether the app launches the llama server with <c>--agent</c>,
+    /// enabling llama.cpp's built-in agent tools and CORS proxy. Defaults to
+    /// true. Set by the caller (App.OnLaunched reads it from
+    /// <c>Settings.Current.AgentModeEnabled</c>) — kept here rather than
+    /// reading <c>Settings</c> directly to avoid a circular project dependency.
+    /// Only affects servers the app launches: an adopted already-running
+    /// server keeps whatever arguments it was started with, and a changed
+    /// value takes effect on the next server start.
+    /// </summary>
+    public bool AgentModeEnabled { get; set; } = true;
+
+    /// <summary>
     /// Per-model context-length preferences (keyed by server model id,
     /// <c>repo:quant</c>), rendered into a llama.cpp <c>--models-preset</c> INI
     /// at server launch so the router spawns each child with its chosen
@@ -935,7 +947,7 @@ public sealed class LlamaManager
     /// Snapshot of the settings that shape the server process at launch: the
     /// endpoint (<see cref="ServerPort"/>, <see cref="ListenAddress"/>,
     /// <see cref="ApiKey"/>), the launch flags (idle unload, models-max, KV
-    /// cache types, custom arguments) and the launch environment (HF cache
+    /// cache types, custom arguments, agent mode) and the launch environment (HF cache
     /// directory, HF token). <see cref="ApplyLaunchSettings"/> diffs a fresh
     /// snapshot against the live one. Not the preset-INI channel (context
     /// lengths, spec types, enrolled folders) — those reach a running server
@@ -951,7 +963,8 @@ public sealed class LlamaManager
         int MaxLoadedModels,
         string CacheTypeK,
         string CacheTypeV,
-        string? CustomServeArguments);
+        string? CustomServeArguments,
+        bool AgentModeEnabled);
 
     /// <summary>
     /// The endpoint part of a snapshot: a change here means the REST client
@@ -974,12 +987,14 @@ public sealed class LlamaManager
            || a.MaxLoadedModels != b.MaxLoadedModels
            || a.CacheTypeK != b.CacheTypeK
            || a.CacheTypeV != b.CacheTypeV
-           || a.CustomServeArguments != b.CustomServeArguments;
+           || a.CustomServeArguments != b.CustomServeArguments
+           || a.AgentModeEnabled != b.AgentModeEnabled;
 
     /// <summary>The live values as a <see cref="LaunchSettings"/> snapshot.</summary>
     internal LaunchSettings CurrentLaunchSettings => new(
         ServerPort, ListenAddress, ApiKey, CacheDirectory, HuggingFaceToken,
-        IdleUnloadSeconds, MaxLoadedModels, CacheTypeK, CacheTypeV, CustomServeArguments);
+        IdleUnloadSeconds, MaxLoadedModels, CacheTypeK, CacheTypeV, CustomServeArguments,
+        AgentModeEnabled);
 
     /// <summary>
     /// Applies a fresh settings snapshot (the user saved Settings while the
@@ -1032,6 +1047,7 @@ public sealed class LlamaManager
         CacheTypeK = next.CacheTypeK;
         CacheTypeV = next.CacheTypeV;
         CustomServeArguments = next.CustomServeArguments;
+        AgentModeEnabled = next.AgentModeEnabled;
         try { LaunchSettingsChanged?.Invoke(this, EventArgs.Empty); }
         catch (Exception ex) { Log.Warn(ex, "LaunchSettingsChanged handler threw"); }
         return true;
@@ -1433,6 +1449,8 @@ public sealed class LlamaManager
     /// non-empty <paramref name="modelsDir"/> adds
     /// <c>--models-dir</c> (local models the "Open With" flow imports —
     /// see <see cref="ManagedModelsDir"/> and <see cref="LocalModelImport"/>);
+    /// <paramref name="agentModeEnabled"/> adds <c>--agent</c> (llama.cpp's
+    /// built-in agent tools and CORS proxy, enabled by default);
     /// <paramref name="customArguments"/> tokens are
     /// appended LAST so they can override the built-in flags (llama.cpp honors
     /// the last occurrence) — except the reserved bind/auth flags, which
@@ -1447,7 +1465,8 @@ public sealed class LlamaManager
         string? cacheTypeV,
         string? contextPresetPath,
         IReadOnlyList<string>? customArguments,
-        string? modelsDir = null)
+        string? modelsDir = null,
+        bool agentModeEnabled = true)
     {
         // `serve` is the unified subcommand (replaces the old llama-server).
         // Router mode hosts the webui and serves requests even with no model
@@ -1462,6 +1481,9 @@ public sealed class LlamaManager
             serverPort.ToString(),
             "--jinja",
         };
+
+        if (agentModeEnabled)
+            args.Add("--agent");
 
         // The API key is deliberately neither a process argument (argv is
         // readable by any local user via WMI) nor a file on disk — it is handed
@@ -1770,7 +1792,7 @@ public sealed class LlamaManager
             foreach (var arg in BuildServeArguments(
                          ServerPort, ListenAddress, IdleUnloadSeconds, MaxLoadedModels,
                          CacheTypeK, CacheTypeV, contextPresetPath, customArguments,
-                         ManagedModelsDir))
+                         ManagedModelsDir, AgentModeEnabled))
                 psi.ArgumentList.Add(arg);
 
             // Point the HF cache at the user-configured directory so the server
@@ -1818,6 +1840,7 @@ public sealed class LlamaManager
                 ? ""
                 : " " + Common.ServeArgumentPolicy.RedactForLog(customArguments);
             Log.Info($"starting llama server: {BinaryPath} serve --host {ListenAddress} --port {ServerPort} --jinja" +
+                (AgentModeEnabled ? " --agent" : "") +
                 (ApiKey is not null ? " (LLAMA_API_KEY set)" : "") +
                 (IdleUnloadSeconds > 0 ? $" --sleep-idle-seconds {IdleUnloadSeconds}" : "") +
                 $" --models-max {Math.Max(0, MaxLoadedModels)} --models-memory-margin {ModelsMemoryMarginMb}" +

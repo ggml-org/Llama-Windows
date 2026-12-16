@@ -537,7 +537,8 @@ namespace LlamaApp
                 Settings.Current.MaxLoadedModels,
                 Settings.Current.CacheTypeK,
                 Settings.Current.CacheTypeV,
-                Settings.Current.CustomServeArguments);
+                Settings.Current.CustomServeArguments,
+                Settings.Current.AgentModeEnabled);
 
         /// <summary>
         /// Pushes just-saved Settings into the llama manager and, when a

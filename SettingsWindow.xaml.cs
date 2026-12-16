@@ -10,8 +10,8 @@ namespace LlamaApp
     /// after the Windows 11 Settings app: a left NavigationView with three
     /// pages — General (launch at startup, local models cache), Identity
     /// (Hugging Face token) and Llama (server port, listen address, idle model
-    /// unload, KV cache quantization, custom serve arguments, per-model
-    /// overrides). Saves
+    /// unload, KV cache quantization, agent mode, custom serve arguments,
+    /// per-model overrides). Saves
     /// to <see cref="Settings"/> on Save — staged in a draft and committed
     /// only after the draft passes validation; discards on Cancel.
     /// </summary>
@@ -143,6 +143,7 @@ namespace LlamaApp
             ModelsMaxBox.Value = s.MaxLoadedModels;
             SelectComboBoxTag(KvCacheKBox, s.CacheTypeK, "f16");
             SelectComboBoxTag(KvCacheVBox, s.CacheTypeV, "f16");
+            AgentModeBox.IsChecked = s.AgentModeEnabled;
             CustomArgsBox.Text = s.CustomServeArguments ?? "";
             CustomArgsErrorText.Text = "";
             CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
@@ -622,6 +623,10 @@ namespace LlamaApp
                 ServerApiKey = Settings.Current.ServerApiKey,
 
                 CustomServeArguments = CustomArgsBox.Text.Trim(),
+
+                // llama.cpp's built-in agent tools and CORS proxy (--agent).
+                // A launch flag: applied live via the post-save server restart.
+                AgentModeEnabled = AgentModeBox.IsChecked == true,
 
                 // Mirrored into settings.json as a hint for the checkbox on
                 // next open (LoadCurrent still re-reads the real OS state,

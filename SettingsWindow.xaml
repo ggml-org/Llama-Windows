@@ -478,6 +478,7 @@
                                 <RowDefinition Height="Auto" /> <!-- Port + listen address -->
                                 <RowDefinition Height="Auto" /> <!-- Idle unload + max loaded models -->
                                 <RowDefinition Height="Auto" /> <!-- Key/Value cache -->
+                                <RowDefinition Height="Auto" /> <!-- Agent mode -->
                                 <RowDefinition Height="Auto" /> <!-- Custom serve arguments -->
                                 <RowDefinition Height="Auto" /> <!-- Model overrides -->
                                 <RowDefinition Height="Auto" /> <!-- Installation folder -->
@@ -803,8 +804,50 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- Custom serve arguments (free-form, appended last) -->
+                            <!-- Agent mode -->
                             <Border Grid.Row="4"
+                                    Grid.ColumnSpan="2"
+                                    Padding="16,14"
+                                    CornerRadius="8"
+                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border Grid.Column="0"
+                                            Width="36" Height="36"
+                                            CornerRadius="{ThemeResource ControlCornerRadius}"
+                                            Background="{StaticResource BrandAccentBrush}"
+                                            VerticalAlignment="Top">
+                                        <FontIcon Glyph="&#xE7EF;"
+                                                  FontSize="16"
+                                                  Foreground="White"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center" />
+                                    </Border>
+                                    <StackPanel Grid.Column="1" Spacing="2">
+                                        <TextBlock Text="Agent Mode"
+                                                   FontSize="14"
+                                                   FontWeight="SemiBold" />
+                                        <TextBlock Text="Enable llama.cpp's built-in agent tools and CORS proxy (--agent). Llama restarts a running server to apply the change."
+                                                   FontSize="12"
+                                                   Opacity="0.6"
+                                                   TextWrapping="WrapWholeWords" />
+                                    </StackPanel>
+                                    <CheckBox x:Name="AgentModeBox"
+                                              Grid.Column="2"
+                                              VerticalAlignment="Top"
+                                              MinWidth="0"
+                                              ToolTipService.ToolTip="Enable llama server agent mode (--agent)" />
+                                </Grid>
+                            </Border>
+
+                            <!-- Custom serve arguments (free-form, appended last) -->
+                            <Border Grid.Row="5"
                                     Grid.ColumnSpan="2"
                                     Padding="16,14"
                                     CornerRadius="8"
@@ -834,7 +877,7 @@
                                                    FontWeight="SemiBold"
                                                    VerticalAlignment="Center" />
                                     </Grid>
-                                    <TextBlock Text="Extra arguments appended after the built-in ones, so they can override them. Use the same syntax as the llama.cpp command line — quote values that contain spaces. The server's bind flags (--host, --port), --api-key, --models-preset and --models-dir are managed by Llama and can't be used here. Llama restarts a running server to apply the change; if the server rejects a flag, the failure reason appears on the status dot."
+                                    <TextBlock Text="Extra arguments appended after the built-in ones, so they can override them. Use the same syntax as the llama.cpp command line — quote values that contain spaces. The server's bind flags (--host, --port), --api-key, --models-preset, --models-dir and --agent are managed by Llama and can't be used here. Llama restarts a running server to apply the change; if the server rejects a flag, the failure reason appears on the status dot."
                                                FontSize="12"
                                                Opacity="0.6"
                                                TextWrapping="WrapWholeWords" />
@@ -859,7 +902,7 @@
                                  %USERPROFILE%\.llama). Open and Apply are
                                  immediate actions — nothing here goes through
                                  settings.json / the Save button. -->
-                            <Border Grid.Row="5"
+                            <Border Grid.Row="6"
                                     Grid.ColumnSpan="2"
                                     Padding="16,14"
                                     CornerRadius="8"
@@ -924,7 +967,7 @@
 
                             <!-- Installation folder (read-only — informational,
                                  not a setting) -->
-                            <Border Grid.Row="6"
+                            <Border Grid.Row="7"
                                     Grid.ColumnSpan="2"
                                     Padding="16,14"
                                     CornerRadius="8"

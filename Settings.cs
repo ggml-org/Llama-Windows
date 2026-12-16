@@ -180,6 +180,17 @@ public sealed class Settings
     public string CustomServeArguments { get; set; } = "";
 
     /// <summary>
+    /// Whether the app launches the llama server with <c>--agent</c>,
+    /// enabling llama.cpp's built-in agent tools and CORS proxy. Defaults to
+    /// true. Set by the caller (App.OnLaunched reads it from
+    /// <c>Settings.Current.AgentModeEnabled</c>) and applied live via the
+    /// post-save server restart. Only affects servers the app launches: an
+    /// adopted already-running server keeps whatever arguments it was started
+    /// with.
+    /// </summary>
+    public bool AgentModeEnabled { get; set; } = true;
+
+    /// <summary>
     /// Whether Llama should launch automatically when the user signs in to
     /// Windows. The authoritative state is the presence of the startup
     /// shortcut managed by <see cref="StartupHelper"/> (in the user's Startup
@@ -412,7 +423,7 @@ public sealed class Settings
     /// Commits a validated settings-window draft: copies every field the
     /// settings window edits (token, cache directory, port, listen address,
     /// API-key requirement and key, idle unload, model cap, KV cache types,
-    /// serve arguments, startup hint, model folders) from
+    /// serve arguments, agent mode, startup hint, model folders) from
     /// <paramref name="draft"/> into this instance — and nothing else. State
     /// the window never touches (onboarding / tray-hint flags, per-model
     /// context lengths and speculative types, the DPAPI blobs
@@ -441,6 +452,7 @@ public sealed class Settings
         CacheTypeK = draft.CacheTypeK;
         CacheTypeV = draft.CacheTypeV;
         CustomServeArguments = draft.CustomServeArguments;
+        AgentModeEnabled = draft.AgentModeEnabled;
         LaunchAtStartup = draft.LaunchAtStartup;
         lock (ModelFolders)
         {
