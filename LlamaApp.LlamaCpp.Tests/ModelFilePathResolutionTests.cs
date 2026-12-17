@@ -37,6 +37,41 @@ public sealed class ModelFilePathResolutionTests : IDisposable
             _managed);
 
     [Fact]
+    public void Configured_Cache_Models_Keep_Their_Context_Presets()
+    {
+        var manager = new LlamaManager(2276, "127.0.0.1", null,
+            new UserModelOverrides(Path.Combine(_root, UserModelOverrides.FileName)),
+            _root, startSupervisor: false);
+        var random = new Random(172);
+        for (var i = 0; i < 64; i++)
+        {
+            var cache = Path.Combine(_root, "custom cache " + i);
+            var repo = "model-" + random.Next();
+            var quant = i % 2 == 0 ? "Q4_K_M" : "Q8_0";
+            var id = $"org/{repo}:{quant}";
+            var file = i % 3 == 0
+                ? Path.Combine(cache, $"org_{repo}_{repo}-{quant}.gguf")
+                : Path.Combine(cache, "models--org--" + repo, "snapshots", "commit",
+                    i % 3 == 1 ? "" : quant, $"{repo}-{quant}.gguf");
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllText(file, "GGUF");
+            manager.CacheDirectory = cache;
+
+            Assert.Equal(cache, ModelFileLocator.DefaultCacheRoots(cache)[0]);
+            Assert.Equal(file, manager.FindModelFilePath(id));
+            var context = new KeyValuePair<string, int>(id, random.Next(1, 33) * 1024);
+            var kept = LlamaManager.FilterExistingModels([context], _ => false,
+                modelId => manager.FindModelFilePath(modelId) is not null);
+            Assert.Equal(context, Assert.Single(kept));
+            Assert.Contains($"ctx-size = {context.Value}\n",
+                LlamaManager.RenderModelsPresetIni(kept, []));
+
+            manager.CacheDirectory = Path.Combine(_root, "empty cache");
+            Assert.Null(manager.FindModelFilePath(id));
+        }
+    }
+
+    [Fact]
     public void The_Enrolled_Scan_Map_Resolves_Stem_Ids()
     {
         var file = Path.Combine(_root, "enrolled", "MyModel-Q4_0.gguf");

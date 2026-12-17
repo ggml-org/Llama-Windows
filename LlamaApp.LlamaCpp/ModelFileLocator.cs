@@ -136,11 +136,11 @@ public static class ModelFileLocator
     }
 
     /// <summary>
-    /// The candidate cache roots, most specific first: llama.cpp's own
+    /// The candidate cache roots, most specific first: the configured cache, llama.cpp's own
     /// override, the HF hub overrides, then the observed platform defaults
     /// (hub cache under the user profile; llama.cpp's flat cache).
     /// </summary>
-    public static IReadOnlyList<string> DefaultCacheRoots()
+    public static IReadOnlyList<string> DefaultCacheRoots(string? configuredCache = null)
     {
         var roots = new List<string>();
         void Add(string? path)
@@ -150,6 +150,7 @@ public static class ModelFileLocator
                 roots.Add(path);
         }
 
+        Add(configuredCache);
         Add(Environment.GetEnvironmentVariable("LLAMA_CACHE"));
         Add(Environment.GetEnvironmentVariable("HF_HUB_CACHE"));
         var hfHome = Environment.GetEnvironmentVariable("HF_HOME");
