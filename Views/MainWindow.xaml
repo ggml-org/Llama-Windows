@@ -1003,6 +1003,17 @@
                                  VerticalAlignment="Bottom" />
                     </Grid>
                 </Button>
+                <Button Click="OllamaCloudChat_Click"
+                        Padding="6"
+                        MinWidth="0" MinHeight="0"
+                        VerticalAlignment="Center"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        AutomationProperties.Name="Chat with Ollama Cloud"
+                        ToolTipService.ToolTip="Chat with Ollama Cloud">
+                    <FontIcon Glyph="&#xE753;"
+                              FontSize="14" />
+                </Button>
                 <Button Click="Settings_Click"
                         Padding="6"
                         MinWidth="0" MinHeight="0"

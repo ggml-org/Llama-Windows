@@ -127,6 +127,23 @@ public sealed class Settings
     public string ProtectedServerApiKey { get; set; } = "";
 
     /// <summary>
+    /// Ollama Cloud API key. Never serialized: <see cref="Save"/> writes it
+    /// through DPAPI (bound to this user on this machine).
+    /// </summary>
+    [JsonIgnore]
+    public string OllamaCloudApiKey { get; set; } = "";
+
+    /// <summary>DPAPI-protected form of <see cref="OllamaCloudApiKey"/>.</summary>
+    [JsonPropertyName("ProtectedOllamaCloudApiKey")]
+    public string ProtectedOllamaCloudApiKey { get; set; } = "";
+
+    /// <summary>
+    /// The cloud model name sent to Ollama's direct API. The user can change it
+    /// to any model name listed in Ollama's cloud model library.
+    /// </summary>
+    public string OllamaCloudModel { get; set; } = "gemma4:31b";
+
+    /// <summary>
     /// Seconds of idleness after which the llama server unloads the model from
     /// memory: 300 (5 min, the default), 900 (15 min), 3600 (1 hour), or -1
     /// (never). Five minutes is conservative by default so trying several
@@ -325,6 +342,14 @@ public sealed class Settings
                 if (plaintext.Length > 0)
                     s.ServerApiKey = plaintext;
             }
+
+            if (root.TryGetProperty("ProtectedOllamaCloudApiKey", out var ollamaBlob) &&
+                ollamaBlob.ValueKind == JsonValueKind.String)
+            {
+                var plaintext = Common.SecretProtector.Unprotect(ollamaBlob.GetString());
+                if (plaintext.Length > 0)
+                    s.OllamaCloudApiKey = plaintext;
+            }
     }
 
     /// <summary>
@@ -339,6 +364,7 @@ public sealed class Settings
         {
             ProtectedHuggingFaceToken = Common.SecretProtector.Protect(HuggingFaceToken);
             ProtectedServerApiKey = Common.SecretProtector.Protect(ServerApiKey);
+            ProtectedOllamaCloudApiKey = Common.SecretProtector.Protect(OllamaCloudApiKey);
             // The three collections below are shared BY REFERENCE with
             // background readers/writers (LlamaManager's INI renderer and
             // folder scan, the draft-head poller — see

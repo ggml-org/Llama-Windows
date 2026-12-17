@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<Window
+    x:Class="LlamaApp.Views.OllamaCloudChatWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Window.SystemBackdrop>
+        <MicaBackdrop Kind="Base" />
+    </Window.SystemBackdrop>
+    <Grid Padding="20" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <TextBlock Text="Ollama Cloud"
+                   FontSize="20"
+                   FontWeight="SemiBold" />
+
+        <TextBox x:Name="ModelBox"
+                 Grid.Row="1"
+                 Header="Model"
+                 PlaceholderText="e.g. gemma4:31b" />
+
+        <TextBox x:Name="TranscriptBox"
+                 Grid.Row="2"
+                 IsReadOnly="True"
+                 AcceptsReturn="True"
+                 TextWrapping="Wrap"
+                 VerticalScrollBarVisibility="Auto"
+                 AutomationProperties.Name="Ollama Cloud conversation" />
+
+        <TextBox x:Name="PromptBox"
+                 Grid.Row="3"
+                 AcceptsReturn="True"
+                 TextWrapping="Wrap"
+                 MinHeight="72"
+                 PlaceholderText="Ask Ollama Cloud…" />
+
+        <Grid Grid.Row="4" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="StatusText"
+                       VerticalAlignment="Center"
+                       TextWrapping="Wrap" />
+            <Button x:Name="SendButton"
+                    Grid.Column="1"
+                    Content="Send"
+                    Click="Send_Click"
+                    MinWidth="88" />
+        </Grid>
+    </Grid>
+</Window>

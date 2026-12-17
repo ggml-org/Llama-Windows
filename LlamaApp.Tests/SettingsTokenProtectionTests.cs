@@ -25,6 +25,29 @@ public sealed class SettingsTokenProtectionTests
         Assert.Contains("ProtectedHuggingFaceToken", json);
     }
 
+    [Fact]
+    public void OllamaCloudApiKey_IsNeverSerializedAsPlaintext()
+    {
+        var settings = new Settings { OllamaCloudApiKey = "ollama_cloud_secret" };
+
+        var json = JsonSerializer.Serialize(settings, Indented);
+
+        Assert.DoesNotContain("ollama_cloud_secret", json);
+        Assert.Contains("ProtectedOllamaCloudApiKey", json);
+    }
+
+    [Fact]
+    public void RestoreSecrets_RestoresOllamaCloudApiKeyFromProtectedBlob()
+    {
+        var blob = SecretProtector.Protect("ollama_cloud_secret");
+        var json = JsonSerializer.Serialize(new { ProtectedOllamaCloudApiKey = blob });
+
+        var settings = new Settings();
+        Settings.RestoreSecrets(settings, json);
+
+        Assert.Equal("ollama_cloud_secret", settings.OllamaCloudApiKey);
+    }
+
     // (Save() itself is not exercised here — it writes the real per-user
     // settings.json — but it only routes through SecretProtector.Protect,
     // whose DPAPI round-trip has its own tests.)

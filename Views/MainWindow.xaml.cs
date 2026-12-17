@@ -65,6 +65,7 @@ namespace LlamaApp.Views
         private long _lastDeactivateHideMs;
         private long _lastShownMs;
         private IntPtr _hwnd;
+        private OllamaCloudChatWindow? _ollamaCloudChatWindow;
 
         /// <summary>
         /// Set by the tray manager when the app is truly exiting so the
@@ -3143,20 +3144,45 @@ namespace LlamaApp.Views
         private void Settings_Click(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
             => OpenSettings();
 
+        private void OllamaCloudChat_Click(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
+        {
+            if (string.IsNullOrWhiteSpace(Settings.Current.OllamaCloudApiKey))
+            {
+                OpenSettings(showIdentity: true);
+                return;
+            }
+
+            HideFlyout();
+            if (_ollamaCloudChatWindow is not null)
+            {
+                _ollamaCloudChatWindow.Activate();
+                return;
+            }
+
+            var window = new OllamaCloudChatWindow(
+                Settings.Current.OllamaCloudApiKey,
+                Settings.Current.OllamaCloudModel);
+            _ollamaCloudChatWindow = window;
+            window.Closed += (_, _) => _ollamaCloudChatWindow = null;
+            window.Activate();
+        }
+
         /// <summary>
         /// Opens the Settings window (shared by the flyout's gear and the tray
         /// context menu). Hides the flyout first so the settings dialog isn't
         /// drawn behind it (the flyout would otherwise immediately deactivate
         /// and hide on its own, but doing it explicitly avoids a flash).
         /// <paramref name="showAdvanced"/> deep-links to the Settings → Llama
-        /// page (the preset-override warning's "Open settings" action).
+        /// page (the preset-override warning's "Open settings" action);
+        /// <paramref name="showIdentity"/> opens the credential settings page.
         /// </summary>
-        public void OpenSettings(bool showAdvanced = false)
+        public void OpenSettings(bool showAdvanced = false, bool showIdentity = false)
         {
             HideFlyout();
 
             var w = new SettingsWindow();
             if (showAdvanced) w.ShowLlamaPage();
+            else if (showIdentity) w.ShowIdentityPage();
             // The token may have changed — re-resolve the header avatar. Skip
             // when the flyout was never shown (Settings is reachable from the
             // tray menu): the header isn't visible, and the first show's

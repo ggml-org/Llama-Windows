@@ -112,6 +112,8 @@ namespace LlamaApp
         {
             var s = Settings.Current;
             TokenBox.Password = s.HuggingFaceToken ?? "";
+            OllamaCloudApiKeyBox.Password = s.OllamaCloudApiKey ?? "";
+            OllamaCloudModelBox.Text = s.OllamaCloudModel ?? "";
             CacheBox.Text = s.CacheDirectory ?? "";
             _modelFolders.Clear();
             foreach (var folder in s.ModelFolders)
@@ -586,6 +588,8 @@ namespace LlamaApp
         {
             var s = Settings.Current;
             s.HuggingFaceToken = TokenBox.Password;
+            s.OllamaCloudApiKey = OllamaCloudApiKeyBox.Password.Trim();
+            s.OllamaCloudModel = OllamaCloudModelBox.Text.Trim();
             s.CacheDirectory = CacheBox.Text.Trim();
 
             // The NumberBox clamps to 1–65535 while editing; an empty box
@@ -774,6 +778,18 @@ namespace LlamaApp
                 if (item is Microsoft.UI.Xaml.Controls.NavigationViewItem { Tag: "llama" } llamaItem)
                 {
                     llamaItem.IsSelected = true;
+                    return;
+                }
+            }
+        }
+
+        public void ShowIdentityPage()
+        {
+            foreach (var item in NavView.MenuItems)
+            {
+                if (item is Microsoft.UI.Xaml.Controls.NavigationViewItem { Tag: "identity" } identityItem)
+                {
+                    identityItem.IsSelected = true;
                     return;
                 }
             }

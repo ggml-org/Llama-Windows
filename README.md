@@ -19,6 +19,7 @@ Grab the latest `.msixbundle` (x64 + ARM64) from [**Releases**](https://github.c
 - **Model details** — click any model for a context-length picker with per-option memory estimates (read from the GGUF header), remembered per model, plus chat, copy-model-ID, curl-request, and Hugging Face actions
 - **Standard storage** — models live in the Hugging Face cache, shared with `llama.cpp` and other tools
 - **Spotlight-like overlay** — press `Alt+Space` from any app to chat with your loaded model
+- **Ollama Cloud** — chat with hosted Ollama models directly from the tray app using an API key
 
 ## The overlay
 
@@ -45,15 +46,19 @@ top-p = 0.8
 
 The generated `model-context-presets.ini` is rewritten by Llama, so keep custom changes in `models.user.ini`. If llama.cpp rejects an unknown option, Llama retries without the overrides and shows a warning until the file changes.
 
+## Ollama Cloud
+
+Add an Ollama API key in **Settings → Identity**, choose a model name from the [Ollama Cloud model library](https://ollama.com/search?c=cloud), then open the cloud-chat button in the tray flyout. The app sends requests directly to `https://ollama.com/api/chat`; it does not route cloud prompts through the local llama.cpp server. The API key is encrypted for your Windows account with DPAPI. Local models and the local chat flow are unchanged.
+
 ## Privacy
 
-Llama sends no telemetry — no events, no analytics, no install id. The only thing outbound HTTP requests (model downloads, release-update checks, and calls to the local llama-server) carry is the standard User-Agent header:
+Llama sends no telemetry — no events, no analytics, no install id. Local inference stays on your device. When you use Ollama Cloud, your prompts and model requests are sent directly to Ollama and authenticated with your configured API key. Other outbound HTTP requests (model downloads, release-update checks, and calls to the local llama-server) carry the standard User-Agent header:
 
 ```
 llama-win/0.12.0 (10.0.26100; x64)
 ```
 
-— the app version, the Windows build, and the processor architecture. Prompts and inference stay 100% local.
+— the app version, the Windows build, and the processor architecture.
 
 ## Building from source
 
@@ -104,4 +109,4 @@ does not pack the Appx. `dotnet publish` above is sufficient for local use.
 
 ---
 
-Made with 🦙 for Windows 11 · Models run 100% locally — your prompts never leave your machine.
+Made with 🦙 for Windows 11 · Run models locally or connect directly to Ollama Cloud.

@@ -453,6 +453,61 @@
                                                  ToolTipService.ToolTip="Paste your Hugging Face access token" />
                                 </StackPanel>
                             </Border>
+
+                            <Border CornerRadius="8"
+                                    Padding="16,14"
+                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1">
+                                <StackPanel Spacing="10">
+                                    <Grid ColumnSpacing="12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0"
+                                                Width="36" Height="36"
+                                                CornerRadius="{ThemeResource ControlCornerRadius}"
+                                                Background="{StaticResource BrandAccentBrush}"
+                                                VerticalAlignment="Center">
+                                            <FontIcon Glyph="&#xE753;"
+                                                      FontSize="16"
+                                                      Foreground="White"
+                                                      HorizontalAlignment="Center"
+                                                      VerticalAlignment="Center" />
+                                        </Border>
+                                        <TextBlock Grid.Column="1"
+                                                   Text="Ollama Cloud"
+                                                   FontSize="14"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <RichTextBlock FontSize="12"
+                                                   Opacity="0.6"
+                                                   TextWrapping="WrapWholeWords"
+                                                   IsTextSelectionEnabled="False">
+                                        <Paragraph>
+                                            Connect directly to Ollama's hosted API. Your key is
+                                            encrypted for this Windows account and is never sent
+                                            to the local llama server. Create a key at
+                                            <Hyperlink NavigateUri="https://ollama.com/settings/keys">
+                                                ollama.com/settings/keys
+                                            </Hyperlink>
+                                            and choose a model name from the
+                                            <Hyperlink NavigateUri="https://ollama.com/search?c=cloud">
+                                                Ollama Cloud model library
+                                            </Hyperlink>.
+                                        </Paragraph>
+                                    </RichTextBlock>
+                                    <PasswordBox x:Name="OllamaCloudApiKeyBox"
+                                                 PlaceholderText="Ollama API key"
+                                                 PasswordRevealMode="Peek"
+                                                 ToolTipService.ToolTip="Paste your Ollama Cloud API key" />
+                                    <TextBox x:Name="OllamaCloudModelBox"
+                                             PlaceholderText="e.g. gemma4:31b"
+                                             ToolTipService.ToolTip="Model name from the Ollama Cloud model library" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
                     </ScrollViewer>
 
