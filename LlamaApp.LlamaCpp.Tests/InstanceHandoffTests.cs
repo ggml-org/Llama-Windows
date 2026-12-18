@@ -28,6 +28,17 @@ public sealed class InstanceHandoffTests : IDisposable
 
     private string Pending => Path.Combine(_root, ".open-with");
 
+    [Fact]
+    public void Discover_ReplacesPendingInstallAndIsConsumedOnce()
+    {
+        InstanceHandoff.WriteInstall("org/model", Pending);
+        InstanceHandoff.Write(HandoffRequest.Discover, Pending);
+
+        Assert.Equal(new HandoffRequest(HandoffKind.Discover, null, null, null),
+            InstanceHandoff.TryConsume(Pending));
+        Assert.Equal(HandoffRequest.None, InstanceHandoff.TryConsume(Pending));
+    }
+
     // ---- Model requests (Open With / shared .gguf) ----
 
     [Fact]

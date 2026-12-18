@@ -23,18 +23,23 @@ public enum HandoffKind
 
     /// <summary>No payload — a plain second launch, which re-opens the flyout.</summary>
     None,
+
+    /// <summary>Open the model catalog, without a model or install request.</summary>
+    Discover,
 }
 
 /// <summary>
 /// A request consumed by the running instance: a model file path, a
 /// server-known model id, a repo id (plus optional explicit quant) to install,
-/// or shared text.
+/// shared text, or a request to browse models.
 /// </summary>
 public sealed record HandoffRequest(
     HandoffKind Kind, string? ModelPath, string? Text, string? ModelId,
     string? Repo = null, string? Quant = null)
 {
     public static readonly HandoffRequest None = new(HandoffKind.None, null, null, null);
+
+    public static readonly HandoffRequest Discover = new(HandoffKind.Discover, null, null, null);
 
     public static HandoffRequest ForModel(string path) => new(HandoffKind.ModelPath, path, null, null);
 
@@ -116,6 +121,7 @@ public static class InstanceHandoff
             Directory.CreateDirectory(Path.GetDirectoryName(pendingPath)!);
             var payload = request.Kind switch
             {
+                HandoffKind.Discover => "discover",
                 HandoffKind.ModelPath => "model\n" + request.ModelPath,
                 HandoffKind.Text => "text\n" + request.Text,
                 HandoffKind.Image => "image\n" + request.ModelPath,
@@ -169,6 +175,8 @@ public static class InstanceHandoff
     {
         content = content.Trim();
         if (content.Length == 0) return HandoffRequest.None;
+
+        if (content == "discover") return HandoffRequest.Discover;
 
         var markerEnd = content.IndexOf('\n');
         var marker = markerEnd < 0 ? content : content[..markerEnd].TrimEnd('\r');
