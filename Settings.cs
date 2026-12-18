@@ -196,6 +196,32 @@ public sealed class Settings
     public bool TrayHintShown { get; set; } = false;
 
     /// <summary>
+    /// Whether the first-run onboarding is behind this install: set (and
+    /// saved) when the onboarding window finishes or is closed, so a first
+    /// run is taken through setup exactly once. The resolved state is
+    /// authoritative for the onboarding gate (see
+    /// <see cref="Views.OnboardingPresentation.ShouldShowOnboarding"/>):
+    /// <c>false</c> in a file saved before the window closed resumes
+    /// onboarding on the next launch. A settings file written before this
+    /// flag existed counts as completed — see
+    /// <see cref="ResolveOnboardingState"/>.
+    /// </summary>
+    public bool OnboardingCompleted { get; set; } = false;
+
+    /// <summary>
+    /// Whether this run started from a genuinely fresh install — no
+    /// settings.json existed when <see cref="Load"/> ran, captured before any
+    /// startup code could save one (the server API key and the tray hint both
+    /// write the file during a first run; a marker read later would misread
+    /// that fresh install as an upgrade and silently skip onboarding). Never
+    /// serialized: it describes this load, not the install's durable state —
+    /// <see cref="OnboardingCompleted"/> is the persisted form. Settled by
+    /// <see cref="ResolveOnboardingState"/>.
+    /// </summary>
+    [JsonIgnore]
+    public bool FreshInstall { get; private set; }
+
+    /// <summary>
     /// Per-model context-length preferences chosen in the model details view,
     /// keyed by the server model id (<c>repo:quant</c>) — context length is a
     /// per-model choice, not a global one (a 1B model and a 70B model want very
@@ -235,9 +261,14 @@ public sealed class Settings
 
     private static Settings Load()
     {
+        // Captured BEFORE anything can save: startup code (the server API
+        // key, the tray hint) writes settings.json during a first run, so a
+        // marker read later would misread that fresh install as an upgrade
+        // and silently skip onboarding.
+        var settingsFileExisted = File.Exists(SettingsPath);
         try
         {
-            if (File.Exists(SettingsPath))
+            if (settingsFileExisted)
             {
                 var json = File.ReadAllText(SettingsPath);
                 // One parse: deserialization and the legacy-secret migration
@@ -247,6 +278,10 @@ public sealed class Settings
                 if (s != null)
                 {
                     RestoreSecrets(s, doc.RootElement);
+                    var state = ResolveOnboardingState(
+                        settingsFileExisted, OnboardingFlagInFile(doc.RootElement));
+                    s.FreshInstall = state.FreshInstall;
+                    s.OnboardingCompleted = state.OnboardingCompleted;
                     return s;
                 }
             }
@@ -257,7 +292,53 @@ public sealed class Settings
             // crashing the app. The user can re-enter values in the Settings UI.
             Common.Log.Warn(ex, "settings load failed; using defaults");
         }
-        return new Settings();
+        // Defaults — but not for the onboarding state: an existing — even
+        // corrupt — file belongs to an upgrade, whose user must never be
+        // taken through onboarding (such a file has no readable flag, hence
+        // the null).
+        var defaults = new Settings();
+        var fallback = ResolveOnboardingState(settingsFileExisted, onboardingFlagInFile: null);
+        defaults.FreshInstall = fallback.FreshInstall;
+        defaults.OnboardingCompleted = fallback.OnboardingCompleted;
+        return defaults;
+    }
+
+    /// <summary>
+    /// Pure onboarding-state decision behind <see cref="FreshInstall"/> and
+    /// <see cref="OnboardingCompleted"/>, kept free of the file system so the
+    /// migration/default rules are unit-testable.
+    /// <paramref name="onboardingFlagInFile"/> is the completion flag as
+    /// found in settings.json, or null when the file carries no such property
+    /// — every file written before the flag existed, including one too
+    /// corrupt to parse.
+    ///
+    /// <para>Rules: no settings file at all means a fresh install still owing
+    /// onboarding; an existing file without the flag is an upgrade whose user
+    /// is past first run; an explicit flag is honored as-is (<c>false</c> is a
+    /// first run whose settings were saved before its onboarding window
+    /// closed — onboarding then resumes on the next launch).</para>
+    /// </summary>
+    internal static (bool FreshInstall, bool OnboardingCompleted) ResolveOnboardingState(
+        bool settingsFileExisted, bool? onboardingFlagInFile)
+        => (FreshInstall: !settingsFileExisted,
+            OnboardingCompleted: onboardingFlagInFile ?? settingsFileExisted);
+
+    /// <summary>
+    /// The <see cref="OnboardingCompleted"/> flag as written in a settings
+    /// file, or null when the file has no such property (or holds a non-bool
+    /// there). Internal for tests.
+    /// </summary>
+    internal static bool? OnboardingFlagInFile(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty(nameof(OnboardingCompleted), out var flag))
+            return null;
+        return flag.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => null,
+        };
     }
 
     /// <summary>
