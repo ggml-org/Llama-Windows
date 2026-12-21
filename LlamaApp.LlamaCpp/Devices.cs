@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -166,9 +167,17 @@ public static partial class DeviceQuery
         {
             await proc.WaitForExitAsync(timeout.Token);
         }
-        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            try { proc.Kill(entireProcessTree: true); } catch { /* best-effort */ }
+            // Disposing Process does not stop it; a cancelled device query must
+            // release its probe just like the timeout does.
+            try { proc.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { /* Process already exited. */ }
+            catch (Win32Exception ex)
+            {
+                Log.Warn(ex, "Failed to terminate list-devices probe process");
+            }
+            cancel.ThrowIfCancellationRequested();
             return null;
         }
 
