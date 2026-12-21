@@ -2,39 +2,62 @@
 
 **Local LLMs, one click away — right from your Windows system tray.**
 
-Llama is a Windows 11 tray app for running [llama.cpp](https://github.com/ggml-org/llama.cpp) models locally. It's a WinUI 3 port of [Llama for Mac](https://github.com/ggml-org/Llama-macOS).
-
-<img width="1310" height="737" alt="Tray flyout showing available and recommended models" src="https://github.com/user-attachments/assets/6d726939-5c81-4702-a7a4-f28a14ce4876" />
+Llama runs [llama.cpp](https://github.com/ggml-org/llama.cpp) models locally on Windows 11. It's a WinUI 3 port of [Llama for Mac](https://github.com/ggml-org/Llama-macOS).
 
 ## Install
 
-Grab the latest `.msixbundle` (x64 + ARM64) from [**Releases**](https://github.com/ggml-org/Llama-Windows/releases) and double-click to install.
-
-## Highlights
-
-- **Lives in your tray** — a borderless, Mica-backed flyout anchored to the tray icon
-- **Zero-setup llama.cpp** — uses your existing `llama.exe`, or downloads one for you
-- **One-click models** — browse and download recommended models from the Hugging Face Hub
-- **Memory-bounded multi-model serving** — models stay loaded while they fit, with a 1 GiB safety margin and least-recently-used eviction instead of a one-model cap
-- **Model details** — click any model for a context-length picker with per-option memory estimates (read from the GGUF header), remembered per model, plus chat, copy-model-ID, curl-request, and Hugging Face actions
-- **Standard storage** — models live in the Hugging Face cache, shared with `llama.cpp` and other tools
-- **Spotlight-like overlay** — press `Alt+Space` from any app to chat with your loaded model
-
-## The overlay
-
-`Alt+Space` from any app opens a borderless window with the WebUI for whichever model is loaded. It hides instead of closing, so re-summoning is instant and your conversation is still there.
-
 <p align="center">
-  <img src=".images/overlay_streaming.gif" alt="Streaming a response in the overlay" width="640">
+  <a href="https://apps.microsoft.com/detail/9PPPSM6Q21Q6?cid=github-ggml-org-llama-win&amp;mode=full">
+    <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get Llama from the Microsoft Store" width="200" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/ggml-org/Llama-Windows/releases/latest?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=llama-windows&amp;utm_content=readme-download-badge">
+    <img src=".images/download-github.svg" alt="Download Llama from GitHub Releases" width="200" />
+  </a>
 </p>
 
-## How it works
+The GitHub release includes a signed `.msixbundle` for x64 and ARM64. Download it and double-click to install.
 
-Llama manages a `llama serve` process and talks to it over its REST API. Your models stay in the standard Hugging Face cache (`%USERPROFILE%\.cache\huggingface\hub`), shared with `llama.cpp` and HF tooling. Settings and logs live under `%LOCALAPPDATA%\Llama`.
+## Run a model
+
+1. Click the Llama tray icon to open its borderless, Mica-backed flyout. Llama uses a compatible `llama.exe` if it finds one, or downloads one for you.
+2. Browse the recommended models, choose one, and click **Download** to get it from the Hugging Face Hub.
+3. Open the installed model's details and choose **Chat with model**. Llama loads the model if needed and opens the local WebUI.
+
+<img width="1310" height="737" alt="Tray flyout showing available and recommended models" src="https://github.com/user-attachments/assets/6d726939-5c81-4702-a7a4-f28a14ce4876" />
+
+In the model details, **Context length · memory use** shows per-option estimates based on the model's file size and GGUF metadata. Llama remembers your choice per model. You can also copy the model ID, copy a `curl` command for the local API with **Build an API request**, or open the model's Hugging Face page.
+
+## Chat from any app
+
+Press **Alt+Space** while Llama is running to open a Spotlight-style overlay with the local WebUI. The borderless window hides rather than closes when dismissed, so you can bring it right back and pick up your chat.
+
+<p align="center">
+  <img src=".images/overlay_streaming.gif" alt="Streaming a response in the overlay" width="640" />
+</p>
+
+## Serving and storage
+
+Llama manages a local `llama serve` process and talks to it through its REST API. By default, the server can keep multiple models loaded. It reserves 1 GiB of memory headroom and unloads the least recently used models when it needs room, rather than limiting you to one model at a time.
+
+- **Models:** `%USERPROFILE%\.cache\huggingface\hub` by default, the standard Hugging Face cache shared with `llama.cpp` and other Hugging Face tools.
+- **Settings and logs:** `%LOCALAPPDATA%\Llama`.
+
+## Privacy
+
+**Prompts and inference stay on your machine.** Llama sends no telemetry events, analytics, or install ID.
+
+Llama uses the internet to fetch the model catalog, download models or llama.cpp, and check for releases. Its HTTP clients use a standard `User-Agent` header for online requests and calls to the local REST API. The header includes the app version, Windows build, and the machine's processor architecture. For example:
+
+```text
+llama-win/0.12.0 (10.0.26100; x64)
+```
 
 ## Per-model overrides
 
-Advanced llama.cpp options can be set per model in `%USERPROFILE%\.llama\models.user.ini`. Open an installed model's details and choose **Edit** beside Context length to add its section automatically, or open the file from **Settings → Llama → Model Overrides**. Only the keys you set are needed; Llama keeps its generated model paths and other defaults. Choose **Apply overrides** after editing; changes take effect the next time each model loads.
+Set advanced llama.cpp options in `%USERPROFILE%\.llama\models.user.ini`. In an installed model's details, choose **Edit** beside **Context length** to open the file with that model's section added for you. You can also open it from **Settings → Llama → Model Overrides → Open Override File**.
+
+Set only the keys you want to change. Llama keeps the generated model paths and defaults for anything you leave out.
 
 ```ini
 [ggml-org/gemma-4-E4B-it-GGUF:Q8_0]
@@ -43,65 +66,12 @@ temp = 0.7
 top-p = 0.8
 ```
 
-The generated `model-context-presets.ini` is rewritten by Llama, so keep custom changes in `models.user.ini`. If llama.cpp rejects an unknown option, Llama retries without the overrides and shows a warning until the file changes.
+After saving, choose **Apply Overrides** under **Model Overrides**. Changes take effect the next time each model loads. Don't edit `model-context-presets.ini` directly; Llama regenerates it. If llama.cpp rejects an unknown option, Llama retries without the overrides and shows a warning until it reads a changed file.
 
-## Privacy
+## Build from source
 
-Llama sends no telemetry — no events, no analytics, no install id. The only thing outbound HTTP requests (model downloads, release-update checks, and calls to the local llama-server) carry is the standard User-Agent header:
-
-```
-llama-win/0.12.0 (10.0.26100; x64)
-```
-
-— the app version, the Windows build, and the processor architecture. Prompts and inference stay 100% local.
-
-## Building from source
-
-You'll need the **.NET 10 SDK** on Windows (ARM64 or x64 host; the SDK cross-builds both).
-
-The WinUI app is built per-platform — pass the matching `-p:Platform` alongside the `-r` runtime identifier:
-
-```bash
-dotnet build LlamaApp.csproj -c Release -r win-arm64 -p:Platform=ARM64
-dotnet build LlamaApp.csproj -c Release -r win-x64   -p:Platform=x64
-dotnet build LlamaApp.csproj -c Release -r win-x86   -p:Platform=x86
-
-# run the unit tests (two test projects; see the ARM64 note below)
-dotnet test LlamaApp.Tests/LlamaApp.Tests.csproj -c Release
-dotnet test LlamaApp.LlamaCpp.Tests/LlamaApp.LlamaCpp.Tests.csproj -c Release
-
-To get a runnable (unpackaged, loose-files) build, publish it. This is what
-[`.github/workflows/publish.yml`](.github/workflows/publish.yml) produces:
-
-```bash
-dotnet publish LlamaApp.csproj -c Release -r win-arm64 -p:Platform=ARM64 \
-    --self-contained true -p:PublishReadyToRun=false -p:PublishSingleFile=false \
-    -o publish/win-arm64
-```
-
-The app runs unpackaged from that folder. Trim/R2R are off in the official
-builds because the app relies on reflection-based JSON serialization and COM
-`dynamic` interop, which the trimmer would strip (see the IL2026/IL2072
-warnings if you enable `PublishTrimmed`).
-
-**Testing on an ARM64 host:** `LlamaApp.Tests` references the WinUI app, which
-the test project pins to x64 (`SetPlatform=Platform=x64`), so the app assembly
-it loads is x64. On ARM64 Windows, run that suite under the x64 .NET runtime
-(installed at `C:\Program Files\dotnet\x64`) with `--arch x64`:
-
-```bash
-dotnet test LlamaApp.Tests/LlamaApp.Tests.csproj -c Release --arch x64
-```
-
-`LlamaApp.LlamaCpp.Tests` is platform-agnostic and runs natively.
-
-### Building the MSIX
-
-The installed release is a signed `.msix`, produced by the CI
-([`.github/workflows/_build.yml`](.github/workflows/_build.yml)) with Visual
-Studio MSBuild and the `GenerateAppxPackage` target — `dotnet build` alone
-does not pack the Appx. `dotnet publish` above is sufficient for local use.
+See [Building from source](docs/building.md) for prerequisites, build and test commands, and MSIX packaging instructions.
 
 ---
 
-Made with 🦙 for Windows 11 · Models run 100% locally — your prompts never leave your machine.
+Made with 🦙 for Windows 11.
