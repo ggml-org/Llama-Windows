@@ -37,6 +37,32 @@ public sealed class EnrolledFolderScannerTests : IDisposable
         return path;
     }
 
+    /// <summary>A GGUF header with just the architecture, one uint32 key and,
+    /// when given, the deepstack layers the way Qwen3-VL files store them.</summary>
+    private string WriteHeader(string name, string arch, string key, uint value, uint? deepstackLayers = null)
+    {
+        var path = Path.Combine(_root, name);
+        using var w = new BinaryWriter(File.Create(path));
+        void Text(string s) { w.Write((ulong)s.Length); w.Write(s.ToCharArray()); }
+        w.Write(0x46554747u); // "GGUF"
+        w.Write(3u);          // version
+        w.Write(0ul);         // tensor_count
+        w.Write(deepstackLayers is null ? 2ul : 3ul); // metadata_kv_count
+        Text("general.architecture"); w.Write(8u); Text(arch);
+        Text(key); w.Write(4u); w.Write(value);
+        if (deepstackLayers is { } layers && arch == "clip")
+        {
+            // bool array with one entry per vision layer
+            Text("clip.vision.is_deepstack_layers"); w.Write(9u); w.Write(7u); w.Write(27ul);
+            for (var i = 0; i < 27; i++) w.Write(i < layers);
+        }
+        else if (deepstackLayers is { } count)
+        {
+            Text(arch + ".n_deepstack_layers"); w.Write(4u); w.Write(count);
+        }
+        return path;
+    }
+
     // ---- discovery ----
 
     [Fact]
@@ -74,6 +100,112 @@ public sealed class EnrolledFolderScannerTests : IDisposable
         var shardModel = Assert.Single(models, m => m.Name == "big");
         Assert.Equal(shard1, shardModel.ModelPath);   // the FIRST shard stands for the set
         Assert.Null(shardModel.MmprojPath);
+    }
+
+    [Theory]
+    [InlineData("mmproj-gemma-4-12B-it-F16.gguf")]
+    [InlineData("gemma-4-12B-it.mmproj-Q8_0.gguf")]
+    public void Scan_FlatFolder_PairsNamedSidecarsWithTheirOwnModel(string mmprojName)
+    {
+        WriteGguf("gemma-4-12B-it-qat-UD-Q4_K_XL.gguf");
+        WriteGguf("qwen2.5-coder-14b-instruct-q4_k_m.gguf");
+        var mmproj = WriteGguf(mmprojName);
+        var draft = WriteGguf("mtp-gemma-4-12B-it.gguf");
+
+        var models = EnrolledFolderScanner.Scan([_root]);
+
+        var gemma = Assert.Single(models, m => m.Name.StartsWith("gemma"));
+        Assert.Equal(mmproj, gemma.MmprojPath);
+        Assert.Equal(draft, gemma.DraftPath);
+        var qwen = Assert.Single(models, m => m.Name.StartsWith("qwen"));
+        Assert.Null(qwen.MmprojPath);
+        Assert.Null(qwen.DraftPath);
+    }
+
+    [Fact]
+    public void Scan_FlatFolder_PairsUnnamedProjectorsByWidth()
+    {
+        // Many repos ship plain "mmproj-F16.gguf": only the header tells
+        // which model it was made for.
+        WriteHeader("gemma-4-12B-it-Q4_0.gguf", "gemma4", "gemma4.embedding_length", 3840);
+        WriteHeader("Qwen3-VL-8B-Instruct-Q4_0.gguf", "qwen3vl", "qwen3vl.embedding_length", 4096);
+        WriteHeader("qwen2.5-coder-14b-instruct-q4_k_m.gguf", "qwen2", "qwen2.embedding_length", 5120);
+        var gemmaProj = WriteHeader("mmproj-F16.gguf", "clip", "clip.vision.projection_dim", 3840);
+        var qwenProj = WriteHeader("mmproj-F16 (1).gguf", "clip", "clip.vision.projection_dim", 4096);
+
+        var models = EnrolledFolderScanner.Scan([_root]);
+
+        Assert.Equal(gemmaProj, Assert.Single(models, m => m.Name.StartsWith("gemma")).MmprojPath);
+        Assert.Equal(qwenProj, Assert.Single(models, m => m.Name.StartsWith("Qwen3-VL")).MmprojPath);
+        Assert.Null(Assert.Single(models, m => m.Name.StartsWith("qwen2.5-coder")).MmprojPath);
+    }
+
+    [Fact]
+    public void Scan_FlatFolder_SharesAProjectorBetweenVariantsOfTheSameWidth()
+    {
+        WriteHeader("gemma-4-12B-it-Q4_0.gguf", "gemma4", "gemma4.embedding_length", 3840);
+        WriteHeader("gemma-4-12B-it-qat-Q4_0.gguf", "gemma4", "gemma4.embedding_length", 3840);
+        var mmproj = WriteHeader("mmproj-gemma-4-12B-it-qat-F16.gguf", "clip", "clip.vision.projection_dim", 3840);
+
+        Assert.All(EnrolledFolderScanner.Scan([_root]), m => Assert.Equal(mmproj, m.MmprojPath));
+    }
+
+    [Theory]
+    [InlineData("mmproj-Qwen3-VL-8B-Instruct-F16.gguf", null)]
+    [InlineData("mmproj-F16.gguf", 3u)]
+    public void Scan_FlatFolder_KeepsAProjectorFromATextModelOfTheSameEmbeddingLength(
+        string mmprojName, uint? deepstackLayers)
+    {
+        // Both models are 4096 wide, but Qwen3-VL also takes the output of
+        // its deepstack layers, so llama.cpp rejects the pair with Qwen3-8B.
+        WriteHeader("Qwen3-8B-Q4_K_M.gguf", "qwen3", "qwen3.embedding_length", 4096);
+        WriteHeader("Qwen3-VL-8B-Instruct-Q4_K_M.gguf", "qwen3vl", "qwen3vl.embedding_length", 4096, deepstackLayers);
+        var mmproj = WriteHeader(mmprojName, "clip", "clip.vision.projection_dim", 4096, deepstackLayers);
+
+        var models = EnrolledFolderScanner.Scan([_root]);
+
+        Assert.Null(Assert.Single(models, m => m.Name.StartsWith("Qwen3-8B")).MmprojPath);
+        Assert.Equal(mmproj, Assert.Single(models, m => m.Name.StartsWith("Qwen3-VL")).MmprojPath);
+    }
+
+    [Fact]
+    public void Scan_FlatFolder_PairsNamedProjectorsOfTheSameWidthWithTheirOwnModel()
+    {
+        WriteHeader("gemma-3-12b-it-Q4_K_M.gguf", "gemma3", "gemma3.embedding_length", 3840);
+        WriteHeader("gemma-4-12B-it-Q4_K_M.gguf", "gemma4", "gemma4.embedding_length", 3840);
+        var gemma3Proj = WriteHeader("mmproj-gemma-3-12b-it-F16.gguf", "clip", "clip.vision.projection_dim", 3840);
+        var gemma4Proj = WriteHeader("mmproj-gemma-4-12B-it-F16.gguf", "clip", "clip.vision.projection_dim", 3840);
+
+        var models = EnrolledFolderScanner.Scan([_root]);
+
+        Assert.Equal(gemma3Proj, Assert.Single(models, m => m.Name.StartsWith("gemma-3")).MmprojPath);
+        Assert.Equal(gemma4Proj, Assert.Single(models, m => m.Name.StartsWith("gemma-4")).MmprojPath);
+    }
+
+    [Fact]
+    public void Scan_FlatFolder_PrefersSidecarsNamedAfterTheModel()
+    {
+        // The generic names sort first, and the projector's quant tag matches.
+        WriteGguf("gemma-4-12B-it-Q4_K_M.gguf");
+        WriteGguf("mmproj-Q4_K_M.gguf");
+        WriteGguf("mtp-Q8_0.gguf");
+        var mmproj = WriteGguf("mmproj-gemma-4-12B-it-F16.gguf");
+        var draft = WriteGguf("mtp-gemma-4-12B-it.gguf");
+
+        var model = Assert.Single(EnrolledFolderScanner.Scan([_root]));
+
+        Assert.Equal(mmproj, model.MmprojPath);
+        Assert.Equal(draft, model.DraftPath);
+    }
+
+    [Fact]
+    public void Scan_KeepsAProjectorThatMatchesNoModelInTheFolder()
+    {
+        // LLaVA 1.5 projectors store CLIP's own 768 here, not the model width.
+        WriteHeader("llava-v1.5-7b-Q4_K.gguf", "llama", "llama.embedding_length", 4096);
+        var mmproj = WriteHeader("mmproj-model-f16.gguf", "clip", "clip.vision.projection_dim", 768);
+
+        Assert.Equal(mmproj, Assert.Single(EnrolledFolderScanner.Scan([_root])).MmprojPath);
     }
 
     [Fact]

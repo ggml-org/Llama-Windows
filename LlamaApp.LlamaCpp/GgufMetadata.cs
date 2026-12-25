@@ -84,6 +84,72 @@ namespace LlamaApp.Llama
             }
         }
 
+        /// <summary>
+        /// The <c>general.architecture</c> of a model or mmproj GGUF, and the
+        /// width of the embeddings that pass between the two: a model's
+        /// <c>{arch}.embedding_length</c> or a projector's
+        /// <c>projection_dim</c>, times one plus its deepstack layers
+        /// (Qwen3-VL). llama.cpp refuses the pair when the widths differ. Null
+        /// when the header can't be read or has no width.
+        /// </summary>
+        internal static (string Architecture, long Width)? ReadProjectionInfo(string path)
+        {
+            try
+            {
+                using var r = new BinaryReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read));
+                if (r.ReadUInt32() != GgufMagic || r.ReadUInt32() is < 2 or > 3) return null;
+                r.ReadUInt64(); // tensor_count — not needed
+                var kvCount = r.ReadUInt64();
+
+                string? arch = null;
+                long? width = null, audioWidth = null;
+                long deepstackLayers = 0;
+                for (ulong i = 0; i < kvCount && r.BaseStream.Position <= MaxHeaderBytes; i++)
+                {
+                    if (ReadString(r) is not { } key) return null;
+                    // Same early exit as ParseCore: don't walk the tokenizer arrays.
+                    if (width is not null &&
+                        !key.StartsWith(arch + ".", StringComparison.Ordinal) &&
+                        !key.StartsWith("general.", StringComparison.Ordinal))
+                        break;
+
+                    var type = r.ReadUInt32();
+                    if (key == "general.architecture" && type == 8)
+                    {
+                        arch = ReadString(r);
+                    }
+                    else if (key == "clip.vision.projection_dim" || key == arch + ".embedding_length")
+                    {
+                        if ((width = TryReadNumeric(r, type)) is null) return null;
+                    }
+                    else if (key == "clip.audio.projection_dim")
+                    {
+                        if ((audioWidth = TryReadNumeric(r, type)) is null) return null;
+                    }
+                    else if (key == arch + ".n_deepstack_layers")
+                    {
+                        if (TryReadNumeric(r, type) is not { } layers) return null;
+                        deepstackLayers = layers;
+                    }
+                    else if (key == "clip.vision.is_deepstack_layers" && type == 9)
+                    {
+                        // One bool per vision layer.
+                        var elemType = r.ReadUInt32();
+                        var count = r.ReadUInt64();
+                        if (elemType != 7 || count > MaxHeaderBytes) return null;
+                        deepstackLayers = r.ReadBytes((int)count).Count(b => b != 0);
+                    }
+                    else if (!SkipValue(r, type, CancellationToken.None))
+                    {
+                        return null;
+                    }
+                }
+
+                return arch is not null && (width ?? audioWidth) is { } w ? (arch, w * (1 + deepstackLayers)) : null;
+            }
+            catch { return null; } // unreadable / truncated — width unknown
+        }
+
         private static GgufContextInfo? ParseCore(Stream stream, CancellationToken cancel)
         {
             using var r = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
