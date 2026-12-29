@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Linq;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -622,6 +623,15 @@ public sealed class LlamaManager
     // races are handled by the retrying adoption probe (see WaitForReachableAsync).
     private readonly SemaphoreSlim _ensureGate = new(1, 1);
 
+    // Single-flight guard for the install script itself (InstallWithResultAsync,
+    // including the attempts EnsureLlamaOrDownloadAsync runs from inside the
+    // lifecycle above): two concurrent install.ps1 runs race over the same
+    // install dir and scratch dir. Deliberately a SECOND gate — the ensure
+    // lifecycle calls the installer while holding _ensureGate, so sharing it
+    // would self-deadlock, while this one serializes every install attempt
+    // whoever starts it.
+    private readonly SemaphoreSlim _installGate = new(1, 1);
+
     // Single-flight guard for WriteContextPresetsIniAsync: a server start and
     // a concurrent reload (settings change racing a launch) both write the
     // shared --models-preset file, and the loser of File.WriteAllText's
@@ -1226,68 +1236,176 @@ public sealed class LlamaManager
     }
 
     /// <summary>
+    /// Resume first-run setup without downloading install.ps1 again. Resolve
+    /// from disk, not a persisted "installed" flag: a removed or outdated
+    /// binary still needs the ordinary strict install.
+    /// </summary>
+    public async Task<bool> TryUseInstalledRuntimeAsync(CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        var resolved = await ResolveAsync(cancel);
+        cancel.ThrowIfCancellationRequested();
+        if (resolved.Path is null || !LlamaVersion.IsPinnedOrNewer(resolved.Version))
+            return false;
+
+        BinaryPath = resolved.Path;
+        CurrentOrigin = resolved.Kind == ResolutionKind.Managed ? Origin.Managed : Origin.External;
+        Version = resolved.Version;
+        return true;
+    }
+
+    /// <summary>
     /// (Re)installs the app-managed binary by downloading and executing
     /// <see cref="InstallScriptUrl"/>. Also, the retry entry point.
-    /// Cancellation (or an install budget expiring, which surfaces the same
-    /// way) abandons the attempt as if it never ran: the pre-install
+    /// Cancellation abandons the attempt as if it never ran: the pre-install
     /// <see cref="State"/> is restored — leaving <see cref="InstallState.Installing"/>
     /// behind would strand the UI's update indicator — and the
-    /// <see cref="OperationCanceledException"/> still reaches the caller.
+    /// <see cref="OperationCanceledException"/> still reaches the caller. An
+    /// install budget expiring (the script download's timeout) is NOT the
+    /// caller's cancellation: it is a failed attempt and simply returns
+    /// <see langword="false"/> (see <see cref="InstallWithResultAsync"/>).
+    /// This is the behavior-compatible wrapper over
+    /// <see cref="InstallWithResultAsync"/> for the app's normal (non-onboarding)
+    /// flow: a plain attempt without <c>REQUIRE_RUNTIME</c>, success as a bool.
     /// </summary>
     public async Task<bool> InstallAsync(CancellationToken cancel = default)
+        => (await InstallWithResultAsync(new InstallAttemptOptions(), progress: null, cancel)).Success;
+
+    /// <summary>
+    /// One installer attempt with full outcome reporting — the onboarding
+    /// entry point: the first attempt passes
+    /// <see cref="InstallAttemptOptions.RequireRuntime"/> (the install
+    /// script's child environment then carries <c>REQUIRE_RUNTIME=1</c> and
+    /// the script requires the GPU runtime), the retry omits it (the variable
+    /// is removed from the child environment so the script's own fallback
+    /// applies). Nothing is passed to the script beyond that environment, and
+    /// no GPU is ever probed by the app.
+    ///
+    /// <para>The PowerShell child's stdout and stderr are streamed live as
+    /// <see cref="InstallOutput"/> lines through <paramref name="progress"/>
+    /// and retained in the returned <see cref="InstallRunResult"/> with the
+    /// real exit code — CLIXML blocks are filtered out of both views (the raw
+    /// streams stay in the debug log) and a nonzero code is never discarded
+    /// (<see cref="InstallRunResult.ExitCode"/> is <c>-1</c> only when
+    /// PowerShell never ran: download, integrity, or start failures).
+    /// Success additionally requires the post-install binary/version proof
+    /// below: exit code 0 alone is not an installation.</para>
+    ///
+    /// <para>Cancellation mirrors <see cref="InstallAsync"/>: the pre-install
+    /// <see cref="State"/> is restored and the
+    /// <see cref="OperationCanceledException"/> still reaches the caller (no
+    /// result is fabricated). Only the caller's own token does this — a budget
+    /// expiring (the script download's timeout) is a failed attempt, reported
+    /// as a result with <see cref="InstallRunResult.ExitCode"/> <c>-1</c> and a
+    /// <see cref="InstallRunResult.FailureMessage"/>, never a cancellation.
+    /// Attempts are serialized with the rest of the install lifecycle so two
+    /// direct calls can never run the script at once — and the serialization is
+    /// acquired before any state is touched, so a queued (or cancelled while
+    /// queued) attempt can never capture — and later "restore" — the
+    /// <see cref="InstallState.Installing"/> of the attempt ahead of it.</para>
+    /// </summary>
+    public async Task<InstallRunResult> InstallWithResultAsync(
+        InstallAttemptOptions options, IProgress<InstallOutput>? progress = null, CancellationToken cancel = default)
     {
-        var priorState = State;
-        State = InstallState.Installing;
+        ArgumentNullException.ThrowIfNull(options);
+        return await RunInstallAttemptAsync(options, DownloadAndRunInstallerAsync, progress, cancel);
+    }
+
+    /// <summary>
+    /// The install-attempt lifecycle behind <see cref="InstallWithResultAsync"/>
+    /// with the process runner injected (<paramref name="runInstaller"/> is
+    /// <c>DownloadAndRunInstallerAsync</c> in production), so the gate/state
+    /// contract below is testable without downloading or spawning anything.
+    /// </summary>
+    internal async Task<InstallRunResult> RunInstallAttemptAsync(
+        InstallAttemptOptions options,
+        Func<InstallAttemptOptions, IProgress<InstallOutput>?, CancellationToken, Task<InstallerProcessRun>> runInstaller,
+        IProgress<InstallOutput>? progress,
+        CancellationToken cancel)
+    {
+        // Serialize with every install attempt — including the ones
+        // EnsureLlamaOrDownloadAsync runs while holding its own lifecycle
+        // gate: two install.ps1 runs at once race over the same install
+        // and scratch dirs and double-report state. The gate is acquired
+        // BEFORE any state is touched: a queued (or cancelled-while-queued)
+        // attempt must never capture — and later "restore" — the Installing
+        // state of the attempt ahead of it, and a cancelled wait leaves the
+        // state machine completely untouched.
+        await _installGate.WaitAsync(cancel);
         try
         {
-            await DownloadAndRunInstallerAsync(cancel);
-            // Exit code 0 = success (DownloadAndRunInstallerAsync throws
-            // otherwise): the pinned build should now be installed. Pick the
-            // active binary through the same rule as a normal resolve
-            // (PreferManagedBinary): a supported external PATH hit still wins
-            // — the install must not displace the user's own engine — while an
-            // older or unreadable external hit earlier on PATH is never
-            // reselected over the build that was just installed (that shadow
-            // is exactly the fallback this rule exists for). FindOnPath reads
-            // the registry user/machine PATH, which is what sees a PATH entry
-            // the installer just added (a child process can't update our own
-            // environment block).
-            if (await SelectBinaryAsync(FindOnPath("llama.exe"), ExistingManagedBinary(), cancel) is not { } chosen)
-                throw new IOException("Install script succeeded but 'llama' was not found on PATH.");
-            // Success is only reportable when the binary the app would launch
-            // satisfies the pinned runtime: a script that silently delivered an
-            // older build — or a result whose version cannot be read — must not
-            // be counted as installed (the next ensure would immediately
-            // reinstall). A newer external engine remains valid: the pin is a
-            // floor, not a match.
-            if (!LlamaVersion.IsPinnedOrNewer(chosen.Version))
-                throw new IOException(
-                    $"Install script succeeded but the resolved 'llama' at '{chosen.Path}' is not " +
-                    $"{LlamaVersion.LLAMA_VERSION} or newer (version '{chosen.Version ?? "<unreadable>"}').");
-            BinaryPath = chosen.Path;
-            CurrentOrigin = IsManagedPath(BinaryPath) ? Origin.Managed : Origin.External;
-            Version = chosen.Version;
-            State = InstallState.Idle;
-            return true;
+            var priorState = State;
+            State = InstallState.Installing;
+            var exitCode = -1;
+            var stdout = string.Empty;
+            var stderr = string.Empty;
+            try
+            {
+                var run = await runInstaller(options, progress, cancel);
+                exitCode = run.ExitCode;
+                stdout = run.Stdout;
+                stderr = run.Stderr;
+                if (run.ExitCode != 0)
+                    throw new IOException($"install.ps1 exited with code {run.ExitCode}.\n{run.Stderr}");
+                // Exit code 0 = success: the pinned build should now be installed. Pick the
+                // active binary through the same rule as a normal resolve
+                // (PreferManagedBinary): a supported external PATH hit still wins
+                // — the install must not displace the user's own engine — while an
+                // older or unreadable external hit earlier on PATH is never
+                // reselected over the build that was just installed (that shadow
+                // is exactly the fallback this rule exists for). FindOnPath reads
+                // the registry user/machine PATH, which is what sees a PATH entry
+                // the installer just added (a child process can't update our own
+                // environment block).
+                if (await SelectBinaryAsync(FindOnPath("llama.exe"), ExistingManagedBinary(), cancel) is not { } chosen)
+                    throw new IOException("Install script succeeded but 'llama' was not found on PATH.");
+                // Success is only reportable when the binary the app would launch
+                // satisfies the pinned runtime: a script that silently delivered an
+                // older build — or a result whose version cannot be read — must not
+                // be counted as installed (the next ensure would immediately
+                // reinstall). A newer external engine remains valid: the pin is a
+                // floor, not a match.
+                if (!LlamaVersion.IsPinnedOrNewer(chosen.Version))
+                    throw new IOException(
+                        $"Install script succeeded but the resolved 'llama' at '{chosen.Path}' is not " +
+                        $"{LlamaVersion.LLAMA_VERSION} or newer (version '{chosen.Version ?? "<unreadable>"}').");
+                BinaryPath = chosen.Path;
+                CurrentOrigin = IsManagedPath(BinaryPath) ? Origin.Managed : Origin.External;
+                Version = chosen.Version;
+
+                State = InstallState.Idle;
+                return new InstallRunResult(true, exitCode, stdout, stderr, options.RequireRuntime, null);
+            }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+            {
+                // A cancelled attempt never happened: restore exactly the state it
+                // interrupted (a cancelled retry keeps its earlier Failed record)
+                // — the setter raises StateChanged for the transition out of
+                // Installing. A throwing handler must not replace the cancellation
+                // the caller is owed (same rule as RaiseOverridesStateChanged).
+                try { State = priorState; }
+                catch (Exception ex) { Log.Warn(ex, "StateChanged handler threw"); }
+                throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                // NOT the caller's token: a budget expiring (the script
+                // download's timeout) is a failed attempt, never a cancellation
+                // the caller is owed — it gets a result like any other failure.
+                Log.Error(ex, "llama binary install aborted by its time budget");
+                FailureMessage = ex.Message;
+                State = InstallState.Failed;
+                return new InstallRunResult(false, exitCode, stdout, stderr, options.RequireRuntime, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "llama binary install failed");
+                FailureMessage = ex.Message;
+                State = InstallState.Failed;
+                return new InstallRunResult(false, exitCode, stdout, stderr, options.RequireRuntime, ex.Message);
+            }
         }
-        catch (OperationCanceledException)
-        {
-            // A cancelled attempt never happened: restore exactly the state it
-            // interrupted (a cancelled retry keeps its earlier Failed record)
-            // — the setter raises StateChanged for the transition out of
-            // Installing. A throwing handler must not replace the cancellation
-            // the caller is owed (same rule as RaiseOverridesStateChanged).
-            try { State = priorState; }
-            catch (Exception ex) { Log.Warn(ex, "StateChanged handler threw"); }
-            throw;
-        }
-        catch (Exception ex)
-        {
-            Log.Error(ex, "llama binary install failed");
-            FailureMessage = ex.Message;
-            State = InstallState.Failed;
-            return false;
-        }
+        finally { _installGate.Release(); }
     }
 
     // ---- Server ----
@@ -3439,17 +3557,19 @@ public sealed class LlamaManager
     /// Downloads a model by asking the running llama server to fetch it. The
     /// server (router mode) handles the actual Hugging Face transfer; this
     /// method just <b>POST</b>s <c>{"model": "&lt;name&gt;"}</c> to
-    /// <c>/models</c> and tracks progress via the <c>/models/sse</c> stream.
+    /// <c>/models</c> and tracks progress via the <c>/models/sse</c> stream —
+    /// or, if that stream drops after acceptance, by polling the model list.
     /// <para>Flow:
     /// <list type="number">
     /// <item>Open an SSE connection to <c>/models/sse</c> and start parsing
-    /// events.</item>
+    /// events. If the handshake fails, do not start a download.</item>
     /// <item>POST the model name to <c>/models</c> — the server kicks off the
     /// download and emits <c>download_progress</c> SSE events.</item>
     /// <item>Sum the per-URL <c>done</c>/<c>total</c> bytes from each progress
     /// event and report them via <paramref name="progress"/>.</item>
     /// <item>Complete (return) when a <c>download_finished</c> or
-    /// <c>download_failed</c> event arrives for the model.</item>
+    /// <c>download_failed</c> event arrives for the model — or, in the
+    /// polling fallback, when the model list reports a terminal state.</item>
     /// </list></para>
     /// </summary>
     /// <param name="model">The model to download; <see cref="IModel.ServerModelId"/>
@@ -3464,7 +3584,7 @@ public sealed class LlamaManager
     /// asks the server to stop via <c>POST /models/unload</c> — see
     /// <c>CancelServerDownloadAsync</c> for why not DELETE).</param>
     /// <returns><c>true</c> if the download finished successfully;
-    /// <c>false</c> on failure or cancellation.</returns>
+    /// <c>false</c> on a reported failure. Caller cancellation propagates.</returns>
     public async Task<bool> DownloadModelAsync(IModel model, IProgress<ModelDownloadProgress>? progress = null, CancellationToken cancel = default)
     {
         Log.Info($"downloading model {model.Name}");
@@ -3481,70 +3601,20 @@ public sealed class LlamaManager
         // in the cache).
         var modelName = model.ServerModelId;
 
-        // Open the SSE stream first so we don't miss the earliest progress events.
-        // HttpCompletionOption.ResponseHeadersRead lets us read the body as it
-        // arrives rather than buffering the whole (infinite) stream.
-        // `using` so the response (and its underlying connection / Content stream)
-        // is released on EVERY exit path — the early returns from a POST failure
-        // and the throw on cancellation used to skip the only Dispose() call,
-        // leaking an HTTP connection per failed/canceled download.
+        // Subscribe before POST so a rejected or stalled handshake never
+        // starts an unobserved download. Once accepted, never repost it.
         using var sseResponse = await GetSseResponseAsync(_http, SseOpenHeaderTimeout, cancel);
         sseResponse.EnsureSuccessStatusCode();
-
-        // Read the SSE stream on a background task; it feeds events into a
-        // channel we consume below. This decouples line-by-line parsing from
-        // the POST + completion logic.
-        var stream = await sseResponse.Content.ReadAsStreamAsync(cancel);
-        var reader = new StreamReader(stream);
+        using var content = new StringContent(BuildModelRequestBody(modelName), Encoding.UTF8, "application/json");
+        if (!await TryPostDownloadAsync(_http, modelName, content, DownloadPostTimeout, progress, cancel))
+            return false;
 
         using var sseCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-
-        // POST the model name to /models — the server starts the download.
-        var payload = BuildModelRequestBody(modelName);
-        using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-        try
-        {
-            using var budget = WithTimeout(TimeSpan.FromSeconds(30), cancel);
-            using var postResp = await _http.PostAsync("/models", content, budget.Token);
-            if (!postResp.IsSuccessStatusCode)
-            {
-                var body = await postResp.Content.ReadAsStringAsync(cancel);
-                await sseCts.CancelAsync();
-                progress?.Report(new ModelDownloadProgress(
-                    modelName, 0, 0, Done: false, Failed: true,
-                    Message: $"Server rejected the request ({(int)postResp.StatusCode}): {body}",
-                    HttpStatus: (int)postResp.StatusCode));
-                return false;
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            Log.Error(ex, "download POST threw");
-            await sseCts.CancelAsync();
-            progress?.Report(new ModelDownloadProgress(
-                modelName, 0, 0, Done: false, Failed: true, Message: ex.Message,
-                ExceptionType: ex.GetType().Name));
-            return false;
-        }
-
-        // Consume SSE events until the download finishes or fails for our model.
-        // ParseSseStreamAsync is an async iterator that yields events as they
-        // arrive from the stream — no Task.Run needed since IAsyncEnumerable is
-        // inherently lazy/streaming.
-        //
-        // On completion, we `break` out of the loop rather than cancelling the
-        // SSE stream in-place: cancelling sseCts mid-iteration would make the
-        // next ReadLineAsync throw OperationCanceledException, and since that
-        // exception comes from sseCts (not the user's `cancel` token) it would
-        // escape the `when (cancel.IsCancellationRequested)` guard below and
-        // propagate out of the method — masking a successful download as a
-        // cancellation and skipping the post-download load. Breaking lets the final
-        // block cancel + dispose the stream cleanly with no thrown exception.
-        var success = false;
-        var completed = false;
+        sseCts.CancelAfter(DownloadEventIdleTimeout);
         var aggregateProgress = new ModelDownloadProgressAccumulator();
         try
         {
+            using var reader = new StreamReader(await sseResponse.Content.ReadAsStreamAsync(sseCts.Token));
             await foreach (var (evt, modelId, data) in ParseSseStreamAsync(reader, sseCts.Token))
             {
                 cancel.ThrowIfCancellationRequested();
@@ -3558,15 +3628,14 @@ public sealed class LlamaManager
                 switch (evt)
                 {
                     case "download_progress":
+                        sseCts.CancelAfter(DownloadEventIdleTimeout);
                         progress?.Report(aggregateProgress.Observe(modelName, data));
                         break;
 
                     case "download_finished":
-                        success = true;
                         progress?.Report(new ModelDownloadProgress(
                             modelName, 0, 0, Done: true, Failed: false, Message: "Download complete"));
-                        completed = true;
-                        break;
+                        return true;
 
                     case "download_failed":
                         // Capture the server's real error payload (a string
@@ -3581,11 +3650,8 @@ public sealed class LlamaManager
                         progress?.Report(new ModelDownloadProgress(
                             modelName, 0, 0, Done: false, Failed: true,
                             Message: detail ?? "Download failed"));
-                        completed = true;
-                        break;
+                        return false;
                 }
-
-                if (completed) break; // exit to await foreach; finally cleans up
             }
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
@@ -3596,22 +3662,341 @@ public sealed class LlamaManager
                 modelName, 0, 0, Done: false, Failed: false, Message: "Cancelled"));
             throw;
         }
-        finally
+        catch (Exception ex) when (ex is IOException or HttpRequestException or JsonException or OperationCanceledException)
         {
-            // sseResponse is disposed by its `using` at scope exit; only cancel
-            // the linked token here so an in-flight ReadLineAsync unwinds.
-            await sseCts.CancelAsync();
+            Log.Warn(ex, $"lost download progress stream for {modelName}");
         }
 
-        // The stream ended without a terminal event (server dropped the
-        // connection mid-download): nothing was reported, so the caller's
-        // failure path has no detail to show. Log it so the "check the app
-        // log" guidance has substance. No new progress report — the return
-        // contract and row-state ownership are unchanged.
-        if (!completed && !success)
-            Log.Warn($"SSE stream ended before a terminal download event for {modelName}");
+        Log.Warn($"no terminal download event for {modelName}; tracking through the model list");
+        progress?.Report(new ModelDownloadProgress(modelName, 0, 0, Done: false, Failed: false,
+            Message: "Waiting for download confirmation…"));
+        return await PollDownloadToCompletionAsync(modelName, progress, cancel);
+    }
 
-        return success;
+    private static readonly TimeSpan DownloadEventIdleTimeout = TimeSpan.FromSeconds(60);
+
+    // Per-call time budget for the download-start POST (the shared client runs
+    // with an infinite timeout — see WithTimeout).
+    private static readonly TimeSpan DownloadPostTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Sends the bounded <c>POST /models</c> that starts a download and maps
+    /// every outcome onto the caller's progress/result channels: a rejection
+    /// reports its HTTP status and body, a fault its message/type, and an
+    /// expired <paramref name="budget"/> an explicit failure naming the
+    /// timeout. Internal for deterministic transport-timeout regression tests.
+    ///
+    /// <para>An expired budget is an internal deadline, NOT a user cancel: it
+    /// must never surface as <see cref="OperationCanceledException"/>, or
+    /// callers cannot tell a slow server from the user pressing Cancel. Only
+    /// genuine caller cancellation (the token requested) still throws.</para>
+    /// </summary>
+    /// <returns><c>true</c> when the server accepted the request (2xx);
+    /// <c>false</c> after the failure was reported through
+    /// <paramref name="progress"/>.</returns>
+    internal static async Task<bool> TryPostDownloadAsync(
+        HttpClient http,
+        string modelName,
+        HttpContent content,
+        TimeSpan budget,
+        IProgress<ModelDownloadProgress>? progress,
+        CancellationToken cancel)
+    {
+        try
+        {
+            using var timeout = WithTimeout(budget, cancel);
+            using var resp = await http.PostAsync("/models", content, timeout.Token);
+            if (resp.IsSuccessStatusCode) return true;
+
+            var body = await resp.Content.ReadAsStringAsync(cancel);
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: true,
+                Message: $"Server rejected the request ({(int)resp.StatusCode}): {body}",
+                HttpStatus: (int)resp.StatusCode));
+            return false;
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            // The POST budget expired with the caller's token still live —
+            // an explicit failure naming the timeout, never an escaped OCE
+            // that reads as "the user canceled".
+            Log.Warn($"download POST for {modelName} timed out after {budget.TotalSeconds:0.#}s");
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: true,
+                Message: $"Timed out after {budget.TotalSeconds:0.#}s waiting for the server to accept the download"));
+            return false;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Error(ex, "download POST threw");
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: true, Message: ex.Message,
+                ExceptionType: ex.GetType().Name));
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Poll-based completion tracking for a download whose <c>/models/sse</c>
+    /// stream is unavailable: the POST has already started the download,
+    /// so poll the server's model list (<c>GET /models</c>) about once a second
+    /// until it reports a terminal state — see
+    /// <see cref="ClassifyDownloadPollStep"/>. Each fetch goes through
+    /// <see cref="FetchModelsForPollAsync(CancellationToken)"/>, which keeps a failed fetch
+    /// distinct from an authoritative empty list: a transient error during an
+    /// accepted download backs off (bounded by
+    /// <see cref="DownloadPollMaxFetchFailures"/>) instead of being read as
+    /// "the model is gone".
+    /// Cancellation mirrors the SSE path: the server-side download is stopped
+    /// via <see cref="CancelServerDownloadAsync"/>, <c>Cancelled</c> is
+    /// reported, and the cancellation propagates to the caller.
+    /// </summary>
+    private async Task<bool> PollDownloadToCompletionAsync(
+        string modelName,
+        IProgress<ModelDownloadProgress>? progress,
+        CancellationToken cancel)
+    {
+        var everListed = false;
+        var consecutiveFetchFailures = 0;
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            while (true)
+            {
+                cancel.ThrowIfCancellationRequested();
+                var fetch = await FetchModelsForPollAsync(cancel);
+                if (fetch.Ok) consecutiveFetchFailures = 0;
+                else consecutiveFetchFailures++;
+
+                var entry =
+                    fetch.Models.FirstOrDefault(m => string.Equals(m.Id, modelName, StringComparison.OrdinalIgnoreCase))
+                    ?? fetch.Models.FirstOrDefault(m => (m.IsDownloading || m.IsIncomplete || !modelName.Contains(':')) &&
+                        SameDownloadModel(m.Id, modelName));
+                if (entry is not null) everListed = true;
+
+                switch (ClassifyDownloadPollStep(
+                    fetch.Ok, entry, everListed, consecutiveFetchFailures,
+                    stopwatch.Elapsed, out var failureMessage))
+                {
+                    case DownloadPollStep.Succeeded:
+                        progress?.Report(new ModelDownloadProgress(
+                            modelName, 0, 0, Done: true, Failed: false, Message: "Download complete"));
+                        return true;
+
+                    case DownloadPollStep.Failed:
+                        progress?.Report(new ModelDownloadProgress(
+                            modelName, 0, 0, Done: false, Failed: true,
+                            Message: failureMessage));
+                        return false;
+
+                    case DownloadPollStep.KeepWaiting:
+                        // A successful fetch retries in 1s; a failed fetch
+                        // retries in 1s the first time and backs off to 2s on
+                        // the second consecutive failure (the third terminates).
+                        var delaySeconds = fetch.Ok || consecutiveFetchFailures <= 1 ? 1 : 2;
+                        await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancel);
+                        break;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            // User canceled — ask the server to stop the download, exactly as
+            // the SSE-event path does.
+            await CancelServerDownloadAsync(modelName);
+            progress?.Report(new ModelDownloadProgress(
+                modelName, 0, 0, Done: false, Failed: false, Message: "Cancelled"));
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Terminal-state classification for one <c>GET /models</c> observation
+    /// during the poll-based download tracking (the SSE-less fallback of
+    /// <see cref="DownloadModelAsync"/>). Pure — unit-testable without a
+    /// server.
+    /// </summary>
+    /// <param name="entry">The poll's entry for the download (matched via
+    /// <see cref="SameDownloadModel"/>), or <c>null</c> when the model list
+    /// does not list it.</param>
+    /// <param name="success">On a terminal classification
+    /// (returns <c>true</c>): whether the download completed successfully.
+    /// Meaningless while the download is still in flight.</param>
+    /// <returns><c>true</c> when the poll observed a terminal state — the
+    /// entry listed and no longer downloading (success unless incomplete or
+    /// failed), listed <c>incomplete</c>/<c>failed</c> (failure), or absent:
+    /// the download never appears in the server's model list (failure).
+    /// <c>false</c> while it is listed as still downloading — keep polling.</returns>
+    internal static bool TryClassifyDownloadPoll(ServerModel? entry, out bool success)
+    {
+        if (entry is null)
+        {
+            success = false; // never listed — nothing to wait for
+            return true;
+        }
+        if (entry.IsDownloading)
+        {
+            success = false;
+            return false; // still in flight
+        }
+        success = !entry.IsFailed && (entry.IsLoaded || entry.IsLoading ||
+            string.Equals(entry.Status, "unloaded", StringComparison.OrdinalIgnoreCase));
+        return true;
+    }
+
+    /// <summary>
+    /// The poll's verdict for one model-list observation during the SSE-less
+    /// download tracking (see <see cref="PollDownloadToCompletionAsync"/>):
+    /// keep waiting, or a terminal success/failure.
+    /// </summary>
+    internal enum DownloadPollStep { KeepWaiting, Succeeded, Failed }
+
+    /// <summary>
+    /// One poll fetch result: <c>Ok</c> keeps a failed fetch distinct from an
+    /// authoritative (possibly empty) model list — the distinction
+    /// <see cref="FetchModelsAsync"/> deliberately folds away and the reason
+    /// the poll must not use it.
+    /// </summary>
+    internal readonly record struct ModelPollFetch(bool Ok, IReadOnlyList<ServerModel> Models);
+
+    /// <summary>Consecutive failed model-list fetches the poll tolerates before
+    /// concluding the server is lost.</summary>
+    internal const int DownloadPollMaxFetchFailures = 3;
+
+    /// <summary>How long the poll waits for the download to appear in the
+    /// server's model list before concluding it never will.</summary>
+    internal static readonly TimeSpan DownloadPollNeverListedWindow = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// A download preflight must distinguish an empty list from an unavailable
+    /// one. Only the former is permission to start a new transfer.
+    /// </summary>
+    public async Task<IReadOnlyList<ServerModel>> GetModelsForDownloadAsync(CancellationToken cancel)
+    {
+        var fetch = await FetchModelsForPollAsync(cancel);
+        cancel.ThrowIfCancellationRequested();
+        return fetch.Ok ? fetch.Models : throw new InvalidOperationException(
+            "Couldn’t check existing downloads on the local server. Try again.");
+    }
+
+    /// <summary>
+    /// Poll-local <c>GET /models</c> fetch for the download poll: unlike
+    /// <see cref="FetchModelsAsync"/> it never folds a failed fetch into an
+    /// empty list — <c>Ok = false</c> covers non-success status, transport
+    /// errors and unparseable bodies — so one transient 503/timeout cannot
+    /// end an accepted download. It also skips the request entirely when the
+    /// server is not <see cref="ServerState.Running"/> (a failed fetch, not an
+    /// empty answer) and performs none of the reload/preset machinery.
+    ///
+    /// <para>Caller cancellation propagates as
+    /// <see cref="OperationCanceledException"/>; the per-call 10s budget (same
+    /// pattern as <see cref="FetchModelsAsync"/>) expiring with the caller
+    /// token still live is a failed fetch, never an escaped cancellation.</para>
+    /// </summary>
+    internal Task<ModelPollFetch> FetchModelsForPollAsync(CancellationToken cancel)
+        => FetchModelsForPollAsync(TimeSpan.FromSeconds(10), cancel);
+
+    /// <summary>
+    /// <see cref="FetchModelsForPollAsync(CancellationToken)"/> with an
+    /// explicit per-call budget instead of the fixed 10s, so tests can drive
+    /// the expired-budget path without waiting it out.
+    /// </summary>
+    internal async Task<ModelPollFetch> FetchModelsForPollAsync(TimeSpan budget, CancellationToken cancel)
+    {
+        if (ServerStatus != ServerState.Running)
+            return new ModelPollFetch(false, []);
+
+        try
+        {
+            using var timeout = WithTimeout(budget, cancel);
+            using var resp = await _http.GetAsync("/models", timeout.Token);
+            if (resp.StatusCode != HttpStatusCode.OK)
+            {
+                // Only an authoritative 200 counts: a 202/206 (or any other
+                // 2xx) with a parseable body is not a complete model list and
+                // must not end a previously listed download.
+                Log.Warn($"download-poll model fetch failed: HTTP {(int)resp.StatusCode}");
+                return new ModelPollFetch(false, []);
+            }
+            await using var stream = await resp.Content.ReadAsStreamAsync(cancel);
+            var models = await ParseModelsAsync(stream, cancel);
+            return new ModelPollFetch(models is not null, models ?? []);
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            throw; // caller cancellation stays authoritative
+        }
+        catch (Exception ex)
+        {
+            // Transport error, non-OK status, expired budget, or a read
+            // failure — one failed observation, not the end of the download.
+            Log.Warn($"download-poll model fetch failed: {ex.Message}");
+            return new ModelPollFetch(false, []);
+        }
+    }
+
+    /// <summary>
+    /// Pure classification of one poll observation (see
+    /// <see cref="PollDownloadToCompletionAsync"/>): combines the fetch outcome
+    /// with the model-list entry so transient fetch failures keep the download
+    /// alive while genuine terminal states end it. Terminal failure messages
+    /// match the classifier's predecessors verbatim.
+    /// </summary>
+    /// <param name="fetchSucceeded">Whether this observation's
+    /// <see cref="FetchModelsForPollAsync(CancellationToken)"/> got a valid answer.</param>
+    /// <param name="entry">The poll's entry for the download (matched via
+    /// <see cref="SameDownloadModel"/>), or <c>null</c> when not listed.</param>
+    /// <param name="everListed">Whether any earlier observation listed it.</param>
+    /// <param name="consecutiveFetchFailures">Consecutive failed fetches,
+    /// including this one.</param>
+    /// <param name="elapsed">Time since polling began.</param>
+    /// <param name="failureMessage">On <see cref="DownloadPollStep.Failed"/>:
+    /// the message to report; otherwise <c>null</c>.</param>
+    internal static DownloadPollStep ClassifyDownloadPollStep(
+        bool fetchSucceeded, ServerModel? entry, bool everListed,
+        int consecutiveFetchFailures, TimeSpan elapsed, out string? failureMessage)
+    {
+        if (!fetchSucceeded)
+        {
+            if (consecutiveFetchFailures >= DownloadPollMaxFetchFailures)
+            {
+                failureMessage = "Lost contact with the server while tracking the download";
+                return DownloadPollStep.Failed;
+            }
+            failureMessage = null;
+            return DownloadPollStep.KeepWaiting;
+        }
+
+        if (entry is null)
+        {
+            if (everListed)
+            {
+                failureMessage = "The model left the server's model list before the download completed";
+                return DownloadPollStep.Failed;
+            }
+            if (elapsed >= DownloadPollNeverListedWindow)
+            {
+                failureMessage = "The download never appeared in the server's model list";
+                return DownloadPollStep.Failed;
+            }
+            failureMessage = null;
+            return DownloadPollStep.KeepWaiting;
+        }
+
+        if (!TryClassifyDownloadPoll(entry, out var success))
+        {
+            failureMessage = null;
+            return DownloadPollStep.KeepWaiting;
+        }
+        if (success)
+        {
+            failureMessage = null;
+            return DownloadPollStep.Succeeded;
+        }
+        failureMessage = entry.IsIncomplete
+            ? "The server reports the download as incomplete (partial files are kept — retry to resume)"
+            : "The server reports the download as failed";
+        return DownloadPollStep.Failed;
     }
 
     /// <summary>
@@ -4765,14 +5150,27 @@ public sealed class LlamaManager
     /// repo while the download is in flight (the quant resolves only on
     /// completion), while <paramref name="wantedId"/> is the repo:quant form
     /// the download was started with.
+    /// <para>When <b>both</b> ids carry a quant suffix (the text after the
+    /// last <c>:</c> following the repo's first <c>/</c>), the quants must
+    /// also be equal, case-insensitively: matching on the repo alone would
+    /// cross-terminate concurrent downloads of the same repo in different
+    /// quants (e.g. Q4_0 and Q8_0), letting one download's terminal event
+    /// complete — or fail — the other's watcher. An id without a quant suffix
+    /// keeps the bare-repo matching above.</para>
     /// </summary>
     internal static bool SameDownloadModel(string eventId, string wantedId)
     {
         if (eventId == "*") return true;
         if (string.Equals(eventId, wantedId, StringComparison.OrdinalIgnoreCase)) return true;
-        var eventRepo = eventId.Split(':')[0];
-        var wantedRepo = wantedId.Split(':')[0];
-        return string.Equals(eventRepo, wantedRepo, StringComparison.OrdinalIgnoreCase);
+
+        // Both ids pin a quant: the bare-repo match below is not enough — the
+        // quants must agree for the event to belong to this download.
+        var eventColon = eventId.LastIndexOf(':');
+        var wantedColon = wantedId.LastIndexOf(':');
+        if ((eventColon >= 0) == (wantedColon >= 0)) return false;
+        return eventColon >= 0
+            ? eventId.AsSpan(0, eventColon).Equals(wantedId, StringComparison.OrdinalIgnoreCase)
+            : wantedId.AsSpan(0, wantedColon).Equals(eventId, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -4985,6 +5383,17 @@ public sealed class LlamaManager
 
     // ---- Install ----
 
+    /// <summary>One install.ps1 run's outcome: the PowerShell exit code
+    /// plus the complete stdout/stderr text as the user sees it (the streams
+    /// the pumps reported line by line, with PowerShell's CLIXML blocks
+    /// filtered out — the unfiltered text stays in the debug log). A non-zero
+    /// exit code is data, not an exception.</summary>
+    internal sealed record InstallerProcessRun(int ExitCode, string Stdout, string Stderr);
+
+    /// <summary>One ceiling for the whole install-script download (headers
+    /// AND body) — a hostile trickling endpoint must not stretch it.</summary>
+    private const int ScriptDownloadTimeoutSeconds = 30;
+
     /// <summary>
     /// Absolute path of Windows PowerShell 5.1 — the interpreter the install
     /// script runs under. Internal so tests can pin the invariant.
@@ -4999,14 +5408,25 @@ public sealed class LlamaManager
     /// cached between runs, so every install is a fresh download over HTTPS
     /// (system certificate store validation, no custom cert callback). The
     /// download is pinned to the exact HTTPS URL and bounded in size (see
-    /// <see cref="InstallScriptIntegrity"/>); redirects are refused rather
-    /// than followed, and the body's SHA-256 is logged so an install is
-    /// auditable after the fact; it is deliberately not pinned to a
+    /// <see cref="InstallScriptIntegrity"/>); redirects are refused. The
+    /// body's SHA-256 is logged so an install is auditable after the fact.
+    /// It is deliberately not pinned to a
     /// build-time hash — install.ps1 is revised independently of the app, and
-    /// a stale pin blocked runtime upgrades. Throws on any integrity failure,
-    /// a non-zero exit code, or a download failure.
+    /// a stale pin blocked runtime upgrades. The download budget expiring is a
+    /// <see cref="TimeoutException"/> (a failed install, never a caller
+    /// cancellation); a non-zero exit code is NOT an exception here — it is
+    /// returned in <see cref="InstallerProcessRun.ExitCode"/> with the streamed
+    /// output so the caller reports it verbatim. Once PowerShell has started,
+    /// cancellation kills the whole process tree and drains the output pumps
+    /// (boundedly) before this returns/throws — the run never leaves an orphan
+    /// installer behind, and the exit code and captured output of a started run
+    /// are always reported, never the pre-process sentinel. After the drain
+    /// deadline the captures are frozen and the abandoned pumps canceled/closed,
+    /// so a grandchild holding the pipe handles can neither mutate the result
+    /// nor emit late progress.
     /// </summary>
-    private static async Task DownloadAndRunInstallerAsync(CancellationToken cancel)
+    private static async Task<InstallerProcessRun> DownloadAndRunInstallerAsync(
+        InstallAttemptOptions options, IProgress<InstallOutput>? progress, CancellationToken cancel)
     {
         byte[] scriptBytes;
 
@@ -5018,26 +5438,39 @@ public sealed class LlamaManager
         using (var handler = new SocketsHttpHandler { AllowAutoRedirect = false })
         using (var client = new HttpClient(handler))
         {
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = TimeSpan.FromSeconds(ScriptDownloadTimeoutSeconds);
             client.DefaultRequestHeaders.UserAgent.ParseAdd(HttpUserAgent.Value);
 
-            // One 30s budget across headers AND body: with
+            // One budget across headers AND body: with
             // ResponseHeadersRead, the HttpClient timeout only covers the
             // headers, and a hostile trickling endpoint could otherwise
             // stretch the body read indefinitely (bytes are capped, time
             // wasn't).
-            using var budget = WithTimeout(TimeSpan.FromSeconds(30), cancel);
-            using var resp = await client.GetAsync(
-                InstallScriptUrl, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            using var budget = WithTimeout(TimeSpan.FromSeconds(ScriptDownloadTimeoutSeconds), cancel);
+            try
+            {
+                using var resp = await client.GetAsync(
+                    InstallScriptUrl, HttpCompletionOption.ResponseHeadersRead, budget.Token);
 
-            var responseVerdict = InstallScriptIntegrity.ValidateResponse(
-                (int)resp.StatusCode, resp.RequestMessage?.RequestUri, resp.Content.Headers.ContentLength);
-            if (!InstallScriptIntegrity.IsOk(responseVerdict))
-                throw new IOException(
-                    $"Refusing to run install.ps1: {InstallScriptIntegrity.Describe(responseVerdict)}.");
+                var responseVerdict = InstallScriptIntegrity.ValidateResponse(
+                    (int)resp.StatusCode, resp.RequestMessage?.RequestUri, resp.Content.Headers.ContentLength);
+                if (!InstallScriptIntegrity.IsOk(responseVerdict))
+                    throw new IOException(
+                        $"Refusing to run install.ps1: {InstallScriptIntegrity.Describe(responseVerdict)}.");
 
-            await using var stream = await resp.Content.ReadAsStreamAsync(budget.Token);
-            scriptBytes = await InstallScriptIntegrity.ReadBoundedAsync(stream, cancel: budget.Token);
+                await using var stream = await resp.Content.ReadAsStreamAsync(budget.Token);
+                scriptBytes = await InstallScriptIntegrity.ReadBoundedAsync(stream, cancel: budget.Token);
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+                // The download budget (or the client timeout), NOT the caller's
+                // token: a timed-out script download is a failed install — a
+                // result carrying a FailureMessage — never a cancellation the
+                // caller is owed. Say so instead of surfacing a bare
+                // "The operation was canceled."
+                throw new TimeoutException(
+                    $"Downloading install.ps1 timed out after {ScriptDownloadTimeoutSeconds} seconds.");
+            }
         }
 
         var sha256 = InstallScriptIntegrity.Sha256Hex(scriptBytes);
@@ -5048,10 +5481,9 @@ public sealed class LlamaManager
         // Fileless execution: base64(UTF-16LE) of the validated script for
         // PowerShell's -EncodedCommand. Nothing is written to disk — the
         // body travels from the (hash-logged) response through memory into
-        // the interpreter. The payload is
-        // public script content, so its brief visibility on the child's
-        // command line (WMI/process listings) leaks nothing; the size
-        // guard keeps it inside the CreateProcess command-line limit.
+        // the interpreter. The payload is public script content, so its brief
+        // visibility on the child's command line (WMI/process listings) leaks
+        // nothing; the size guard keeps it inside the CreateProcess limit.
         var encodedScript = InstallScriptIntegrity.EncodeCommand(scriptBytes);
 
         var psi = new ProcessStartInfo
@@ -5073,7 +5505,9 @@ public sealed class LlamaManager
         // LLAMA_VERSION environment variable — inject the pinned tag into the
         // child's environment (never by editing the script bytes). Every
         // install funnels through here, so every install delivers the pin.
-        psi.Environment["LLAMA_VERSION"] = LlamaVersion.LLAMA_VERSION;
+        // The onboarding REQUIRE_RUNTIME switch rides the same environment
+        // (see ApplyInstallEnvironment).
+        ApplyInstallEnvironment(psi.Environment, options);
 
         // -EncodedCommand runs the in-memory payload without a script
         // file. -ExecutionPolicy Bypass is kept for parity with the old
@@ -5084,28 +5518,190 @@ public sealed class LlamaManager
         psi.ArgumentList.Add("-NoProfile");
         psi.ArgumentList.Add("-ExecutionPolicy");
         psi.ArgumentList.Add("Bypass");
+        // Keep host/information/progress records as readable text instead of
+        // the CLIXML PowerShell otherwise emits for redirected output.
+        psi.ArgumentList.Add("-OutputFormat");
+        psi.ArgumentList.Add("Text");
         psi.ArgumentList.Add("-EncodedCommand");
         psi.ArgumentList.Add(encodedScript);
 
-        Log.Info($"running install.ps1 from {InstallScriptUrl} (LLAMA_VERSION={LlamaVersion.LLAMA_VERSION})");
+        Log.Info($"running install.ps1 from {InstallScriptUrl} (LLAMA_VERSION={LlamaVersion.LLAMA_VERSION}, REQUIRE_RUNTIME={options.RequireRuntime})");
         using var proc = new Process();
         proc.StartInfo = psi;
         if (!proc.Start())
             throw new InvalidOperationException("Could not start the install script.");
 
-        // Stream output to debug traces for diagnostics; not surfaced to the UI.
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancel);
-        var stderrTask = proc.StandardError.ReadToEndAsync(cancel);
-        await proc.WaitForExitAsync(cancel);
-        Log.Debug($"install.ps1 exit code {proc.ExitCode}");
+        // Stream both pipes line by line as they arrive (the onboarding UI
+        // shows the script's live output) while retaining the complete raw
+        // text for diagnostics — the captures also filter PowerShell's CLIXML
+        // blocks out of the line stream and the run text. The run's real exit
+        // code travels with it — see InstallerProcessRun.
+        // The captures live HERE, not inside the pumps: a pump that fails or
+        // never finishes must not cost the result the output that already
+        // arrived, or the real exit code (never the pre-process -1/empty
+        // sentinel once PowerShell has run).
+        var stdoutCapture = new InstallOutputCapture(isError: false);
+        var stderrCapture = new InstallOutputCapture(isError: true);
+        // The pumps get their own linked token so a drain timeout can cancel
+        // their reads without touching the caller's token.
+        using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        var stdoutTask = PumpOutputAsync(proc.StandardOutput, stdoutCapture, progress, pumpCts.Token);
+        var stderrTask = PumpOutputAsync(proc.StandardError, stderrCapture, progress, pumpCts.Token);
 
-        var stdout = await stdoutTask;
-        var stderr = await stderrTask;
-        
-        if (stdout.Length > 0) Log.Debug($"install.ps1 stdout: {stdout.Trim()}");
-        if (stderr.Length > 0) Log.Debug($"install.ps1 stderr: {stderr.Trim()}");
-        if (proc.ExitCode != 0)
-            throw new IOException($"install.ps1 exited with code {proc.ExitCode}.\n{stderr}");
+        void StopPumps()
+        {
+            // Freeze first: from here on the captures accept no writes and the
+            // progress sink gets no late lines, even if a grandchild still
+            // holds the pipe handles. Then cancel/close the readers so the
+            // abandoned pumps cannot stay blocked forever.
+            stdoutCapture.Freeze();
+            stderrCapture.Freeze();
+            try { pumpCts.Cancel(); } catch { /* Best-effort — unblocking the abandoned pump. */ }
+            try { proc.StandardOutput.Close(); } catch { /* Best-effort — unblocking the abandoned pump. */ }
+            try { proc.StandardError.Close(); } catch { /* Best-effort — unblocking the abandoned pump. */ }
+        }
+
+        try
+        {
+            await proc.WaitForExitAsync(cancel);
+        }
+        catch
+        {
+            // Cancellation (or a failed wait) must never orphan the installer:
+            // install.ps1 spawns children (downloads, extractors) that would
+            // keep running — and keep racing the next attempt over the install
+            // dir once the gate is released — so kill the whole tree and drain
+            // the pumps (boundedly) before this unwinds and the gate frees.
+            TryKillProcessTree(proc);
+            await DrainPumpsAsync(stdoutTask, stderrTask, OutputDrainTimeout, StopPumps);
+            throw;
+        }
+
+        // The process is gone: the pipes drain to EOF unless a grandchild
+        // inherited the write handles — bound the wait so that can't hang the
+        // install (and its gate) forever. Either way the captured text so far
+        // is the result's; freezing makes that snapshot atomic with the
+        // deadline, so a late pump can neither mutate it nor report after it.
+        await DrainPumpsAsync(stdoutTask, stderrTask, OutputDrainTimeout, StopPumps);
+        var stdout = stdoutCapture.Freeze();
+        var stderr = stderrCapture.Freeze();
+
+        Log.Debug($"install.ps1 exit code {proc.ExitCode}");
+        // The debug log keeps the RAW streams (CLIXML included) — filtering is
+        // for the user-visible output, never for the diagnostic record.
+        if (stdout.RawText.Length > 0) Log.Debug($"install.ps1 stdout: {stdout.RawText.Trim()}");
+        if (stderr.RawText.Length > 0) Log.Debug($"install.ps1 stderr: {stderr.RawText.Trim()}");
+        return new InstallerProcessRun(proc.ExitCode, stdout.Text, stderr.Text);
+    }
+
+    /// <summary>
+    /// The install attempt's child-environment mapping, pure for tests: the
+    /// pinned <see cref="LlamaVersion.LLAMA_VERSION"/> is always injected (never
+    /// by editing the script bytes); <c>REQUIRE_RUNTIME=1</c> is set only for
+    /// the onboarding first attempt (<see cref="InstallAttemptOptions.RequireRuntime"/>),
+    /// and every other attempt REMOVES it — the child inherits our environment
+    /// block, so a leaked or user-set value must never silently keep the
+    /// strict mode alive on the fallback retry.
+    /// </summary>
+    internal static void ApplyInstallEnvironment(
+        IDictionary<string, string?> environment, InstallAttemptOptions options)
+    {
+        environment["LLAMA_VERSION"] = LlamaVersion.LLAMA_VERSION;
+        if (options.RequireRuntime)
+            environment["REQUIRE_RUNTIME"] = "1";
+        else
+            environment.Remove("REQUIRE_RUNTIME");
+    }
+
+    /// <summary>
+    /// Copies one redirected installer pipe into <paramref name="capture"/>
+    /// (see <see cref="InstallOutputCapture"/>), reporting each completed
+    /// CLIXML-filtered line through <paramref name="progress"/> as it
+    /// arrives. The capture is caller-owned, so the text already read survives
+    /// a pump that fails or is abandoned — it is the run's output whatever
+    /// happens to the pipe. Once the capture is frozen (the drain deadline
+    /// passed) the pump stops without further writes or reports. A read that
+    /// fails (the killed tree's broken pipe, a throwing progress sink)
+    /// ends the pump quietly after the trailing partial line is flushed to
+    /// <paramref name="progress"/>; the stream otherwise runs to EOF.
+    /// Internal for tests.
+    /// </summary>
+    internal static async Task PumpOutputAsync(
+        TextReader reader, InstallOutputCapture capture, IProgress<InstallOutput>? progress, CancellationToken cancel)
+    {
+        try
+        {
+            var buffer = new char[2048];
+            int read;
+            while ((read = await reader.ReadAsync(buffer.AsMemory(), cancel)) > 0)
+            {
+                var lines = capture.Append(buffer.AsSpan(0, read));
+                if (capture.IsFrozen) return;
+                foreach (var line in lines)
+                {
+                    if (!capture.TryReport(line, progress)) return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The attempt is being cancelled and its tree killed elsewhere —
+            // the capture keeps everything read so far.
+        }
+        catch (ObjectDisposedException) when (capture.IsFrozen)
+        {
+            // The reader was closed after the drain deadline froze the capture.
+        }
+        catch (Exception ex)
+        {
+            Log.Warn(ex, "install output pump stopped early");
+        }
+        if (capture.Flush() is { } trailing) capture.TryReport(trailing, progress);
+    }
+
+    /// <summary>How long a finished (or killed) install waits for its output
+    /// pumps before giving up on a grandchild that inherited the pipe
+    /// handles.</summary>
+    private static readonly TimeSpan OutputDrainTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Awaits the output pumps with a ceiling: a grandchild process that
+    /// inherited the redirected pipe handles keeps them open after the install
+    /// tree is gone, and an unbounded wait would hang the attempt — and its
+    /// gate — forever. True when the pumps finished inside
+    /// <paramref name="bound"/>; on timeout <paramref name="onTimeout"/> runs
+    /// synchronously before returning false so callers can freeze captures and
+    /// unblock the abandoned pumps at the deadline. Internal for tests.
+    /// </summary>
+    internal static async Task<bool> DrainPumpsAsync(
+        Task stdout, Task stderr, TimeSpan bound, Action? onTimeout = null)
+    {
+        var both = Task.WhenAll(stdout, stderr);
+        if (await Task.WhenAny(both, Task.Delay(bound)) != both)
+        {
+            onTimeout?.Invoke();
+            return false;
+        }
+        try { await both; }
+        catch (Exception ex) { Log.Warn(ex, "install output pump failed"); }
+        return true;
+    }
+
+    /// <summary>
+    /// Kills the install script's entire process tree — install.ps1 spawns
+    /// downloader/extractor children that outlive a plain kill — and waits
+    /// (boundedly) for the kill to land, so the install gate is never released
+    /// while an orphaned installer can still touch the install and scratch
+    /// dirs.
+    /// </summary>
+    private static void TryKillProcessTree(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+            proc.WaitForExit((int)OutputDrainTimeout.TotalMilliseconds);
+        }
+        catch (Exception ex) { Log.Warn(ex, "failed to kill the install script process tree"); }
     }
 
     // ---- Version ----

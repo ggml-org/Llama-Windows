@@ -59,7 +59,7 @@ public sealed class Catalog : IModelSource
     }
 
     /// <summary>Maps one internal DTO family onto the public <see cref="ModelFamily"/> shape.</summary>
-    private static ModelFamily ToModelFamily(CatalogFamily family) => new()
+    internal static ModelFamily ToModelFamily(CatalogFamily family) => new()
     {
         Name = family.Name,
         Brand = family.Brand,
@@ -68,6 +68,7 @@ public sealed class Catalog : IModelSource
         Description = family.Description.Replace("**", ""),
         License = family.License,
         Featured = family.Featured,
+        Embedding = family.Embedding,
         Sizes =
         [
             .. family.Sizes.Select(size => new ModelFamilySize
@@ -323,6 +324,7 @@ public sealed class Catalog : IModelSource
         [JsonPropertyName("released")] public string Released { get; set; } = "";
         [JsonPropertyName("license")] public string License { get; set; } = "";
         [JsonPropertyName("featured")] public bool Featured { get; set; }
+        [JsonPropertyName("embedding")] public bool Embedding { get; set; }
         [JsonPropertyName("sizes")] public CatalogSize[] Sizes { get; set; } = [];
     }
 

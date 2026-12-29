@@ -1,0 +1,576 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<Window
+    x:Class="LlamaApp.Views.OnboardingWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:vm="using:LlamaApp.Views"
+    xmlns:cards="using:LlamaApp"
+    mc:Ignorable="d">
+
+    <!--
+        The first-run onboarding window: a SettingsWindow-style centered
+        dialog (custom Mica titlebar, rounded fixed-size chrome) with two
+        pages — llama.cpp server setup (live installer output, runtime
+        recovery, retry) and optional starter model selection
+        (catalog cards, download progress with the overlay GIF + Alt+Space
+        guidance, load, finish). Presentation only: every action forwards to
+        OnboardingViewModel, which owns the flow behind IOnboardingHost.
+    -->
+    <Window.SystemBackdrop>
+        <MicaBackdrop Kind="Base" />
+    </Window.SystemBackdrop>
+
+    <Grid x:Name="RootGrid" RowSpacing="0">
+        <Grid.Resources>
+            <SolidColorBrush x:Key="RuntimeTileBrush" Color="#B91C1C" />
+            <DataTemplate x:Key="FailureMessage" x:DataType="vm:OnboardingViewModel">
+                <StackPanel Spacing="4" Padding="0,0,12,0">
+                    <TextBlock Text="{x:Bind ErrorTitle, Mode=OneWay}"
+                               FontSize="14" FontWeight="SemiBold"
+                               IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                    <TextBlock Text="{x:Bind ErrorText, Mode=OneWay}"
+                               FontSize="13" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                </StackPanel>
+            </DataTemplate>
+            <Style x:Key="CardBorder" TargetType="Border">
+                <Setter Property="CornerRadius" Value="8" />
+                <Setter Property="Padding" Value="16,14" />
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+            </Style>
+            <Style x:Key="IconTile" TargetType="Border">
+                <Setter Property="Width" Value="36" />
+                <Setter Property="Height" Value="36" />
+                <Setter Property="CornerRadius" Value="{ThemeResource ControlCornerRadius}" />
+                <Setter Property="Background" Value="{StaticResource BrandAccentBrush}" />
+                <Setter Property="VerticalAlignment" Value="Center" />
+            </Style>
+        </Grid.Resources>
+
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" /> <!-- Custom titlebar (drag region) -->
+            <RowDefinition Height="*" />    <!-- Page body -->
+            <RowDefinition Height="Auto" /> <!-- Divider -->
+            <RowDefinition Height="Auto" /> <!-- Footer: failure + actions -->
+        </Grid.RowDefinitions>
+
+        <!-- Custom titlebar: Mica extends behind it, with an app label on
+             the left and the system caption buttons (close) on the right.
+             Marked as the drag region via SetTitleBar() in the code-behind. -->
+        <Grid x:Name="AppTitleBar"
+              Grid.Row="0"
+              Height="40"
+              Padding="32,0,0,0">
+            <StackPanel Orientation="Horizontal"
+                        Spacing="8"
+                        VerticalAlignment="Center">
+                <!-- The llama logo keeps a soft 2px margin so it optically
+                     clears the titlebar padding and the label. -->
+                <Image Source="{ThemeResource BrandLogoSource}"
+                       Width="16" Height="16"
+                       Margin="2,0,2,0"
+                       Stretch="Uniform"
+                       VerticalAlignment="Center" />
+                <TextBlock Text="Llama"
+                           FontSize="12"
+                           FontWeight="SemiBold"
+                           Opacity="0.85"
+                           VerticalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Body: exactly one page is visible at a time (the pages' visibility
+             follows the ViewModel). ScrollViewer uses HorizontalScrollBar-
+             Visibility=Disabled so long text wraps instead of overflowing. -->
+        <ScrollViewer x:Name="BodyScroller"
+                      Grid.Row="1"
+                      VerticalContentAlignment="Stretch"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled"
+                      HorizontalScrollMode="Disabled">
+            <!-- MinHeight anchors each page to the scroller's viewport: short
+                 content still fills the body, so the setup card's log row has
+                 real height to stretch into. -->
+            <Grid Padding="32,16,32,8"
+                  MinHeight="{Binding ViewportHeight, ElementName=BodyScroller}">
+
+                <!-- ============ Page 1: llama.cpp server setup ============ -->
+                <!-- Rows: intro (Auto), setup card (*), runtime recovery (Auto)
+                     — the star row gives the setup card's log region whatever
+                     height the page has left. -->
+                <Grid Visibility="{x:Bind ViewModel.ShowServerPage, Mode=OneWay}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Spacing="4" Margin="4,0,0,12">
+                        <TextBlock Text="Welcome to Llama"
+                                   Style="{ThemeResource SubtitleTextBlockStyle}" />
+                        <TextBlock Text="{x:Bind ViewModel.StatusText, Mode=OneWay}"
+                                   FontSize="14"
+                                   FontWeight="SemiBold"
+                                   TextWrapping="Wrap" />
+                        <TextBlock Text="{x:Bind ViewModel.DetailText, Mode=OneWay}"
+                                   FontSize="12"
+                                   Opacity="0.6"
+                                   TextWrapping="WrapWholeWords" />
+                    </StackPanel>
+
+                    <!-- The runtime options and intro take their natural height
+                         first. Only the space left over goes to the log. -->
+                    <Border Style="{StaticResource CardBorder}"
+                            Grid.Row="1"
+                            Visibility="{x:Bind ViewModel.ShowInstallLog, Mode=OneWay}">
+                        <Grid RowSpacing="10">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Grid Grid.Row="0" ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Border x:Name="InstallerLogoTile" Grid.Column="0" Style="{StaticResource IconTile}">
+                                    <!-- The llama logo keeps a soft 8px inset
+                                         inside the 36px tile. -->
+                                    <Image Source="{ThemeResource BrandLogoSource}"
+                                           Width="20" Height="20"
+                                           Margin="8"
+                                           Stretch="Uniform" />
+                                </Border>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="llama.cpp installer output"
+                                               FontSize="14"
+                                               FontWeight="SemiBold" />
+                                    <TextBlock Text="Live stdout and stderr from the install script."
+                                               FontSize="12"
+                                               Opacity="0.6"
+                                               TextWrapping="WrapWholeWords" />
+                                </StackPanel>
+                                <ProgressRing Grid.Column="2"
+                                              Width="22" Height="22"
+                                              VerticalAlignment="Center"
+                                              IsActive="{x:Bind ViewModel.ShowInstallProgress, Mode=OneWay}"
+                                              Visibility="{x:Bind ViewModel.ShowInstallProgress, Mode=OneWay}" />
+                            </Grid>
+                            <Border Grid.Row="1"
+                                    VerticalAlignment="Stretch"
+                                    CornerRadius="4"
+                                    Padding="10,8"
+                                    Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}">
+                                <!-- The outer scroller measures with infinite height.
+                                     A Canvas keeps the log's extent out of that
+                                     measurement; its arranged size gives the inner
+                                     scroller a finite viewport. On short screens
+                                     keep a few lines and let the page scroll. -->
+                                <Canvas x:Name="LogViewport" MinHeight="64">
+                                    <ScrollViewer x:Name="LogScroller"
+                                                  AutomationProperties.Name="Installer output"
+                                                  VerticalScrollBarVisibility="Auto"
+                                                  HorizontalScrollBarVisibility="Auto">
+                                        <ItemsControl x:Name="LogItems" ItemsSource="{x:Bind ViewModel.InstallLog}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:OnboardingLogLine">
+                                                    <StackPanel>
+                                                        <TextBlock Text="{x:Bind Text}"
+                                                                   FontFamily="Consolas"
+                                                                   FontSize="12"
+                                                                   TextWrapping="NoWrap"
+                                                                   Visibility="{x:Bind IsStandard}" />
+                                                        <TextBlock Text="{x:Bind Text}"
+                                                                   FontFamily="Consolas"
+                                                                   FontSize="12"
+                                                                   TextWrapping="NoWrap"
+                                                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                                                   Visibility="{x:Bind IsError}" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </ScrollViewer>
+                                </Canvas>
+                            </Border>
+                        </Grid>
+                    </Border>
+
+                    <!-- Optional acceleration choices come from the installer output. -->
+                    <Border Style="{StaticResource CardBorder}"
+                            Grid.Row="2"
+                            Margin="0,12,0,0"
+                            Visibility="{x:Bind ViewModel.ShowRuntimePanel, Mode=OneWay}">
+                        <StackPanel Spacing="10">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Style="{StaticResource IconTile}">
+                                    <FontIcon Glyph="&#xE946;"
+                                              FontSize="16"
+                                              Foreground="White"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                                </Border>
+                                <TextBlock Grid.Column="1"
+                                           Text="Optional GPU runtime"
+                                           FontSize="14"
+                                           FontWeight="SemiBold"
+                                           VerticalAlignment="Center" />
+                            </Grid>
+                            <ItemsControl ItemsSource="{x:Bind ViewModel.RuntimeChoices, Mode=OneWay}"
+                                          IsEnabled="{x:Bind ViewModel.CanRunPrimaryAction, Mode=OneWay}"
+                                          Visibility="{x:Bind ViewModel.ShowRuntimeChoices, Mode=OneWay}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:OnboardingRuntimeChoice">
+                                        <Border CornerRadius="6"
+                                                Padding="12,10"
+                                                Margin="0,0,0,8"
+                                                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                                BorderThickness="1">
+                                            <Grid ColumnSpacing="12">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="2*" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" Spacing="2">
+                                                    <TextBlock Text="{x:Bind Title}"
+                                                               FontSize="13"
+                                                               FontWeight="SemiBold" />
+                                                    <TextBlock Text="{x:Bind Message}"
+                                                               FontSize="12"
+                                                               Opacity="0.6"
+                                                               TextWrapping="WrapWholeWords" />
+                                                </StackPanel>
+                                                <Button Grid.Column="1"
+                                                        HorizontalAlignment="Stretch"
+                                                        AutomationProperties.Name="{x:Bind DownloadButtonName}"
+                                                        IsEnabled="{x:Bind IsDownloadEnabled}"
+                                                        Tag="{x:Bind}"
+                                                        Click="InstallRuntime_Click">
+                                                    <TextBlock Text="Download &amp; run installer"
+                                                               TextWrapping="Wrap" TextAlignment="Center" />
+                                                </Button>
+                                                <Button Grid.Column="2"
+                                                        HorizontalAlignment="Stretch"
+                                                        AutomationProperties.Name="{x:Bind DownloadPageButtonName}"
+                                                        Tag="{x:Bind}"
+                                                        Click="OpenDownloadPage_Click">
+                                                    <TextBlock Text="Open download page"
+                                                               TextWrapping="Wrap" TextAlignment="Center" />
+                                                </Button>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <!-- Byte-based progress of the runtime download. -->
+                            <StackPanel Spacing="6"
+                                        Visibility="{x:Bind ViewModel.ShowRuntimeProgress, Mode=OneWay}">
+                                <TextBlock Text="{x:Bind ViewModel.RuntimeProgressText, Mode=OneWay}"
+                                           FontSize="12"
+                                           Opacity="0.75" />
+                                <ProgressBar Height="4"
+                                             Value="{x:Bind ViewModel.RuntimeProgressPercent, Mode=OneWay}"
+                                             IsIndeterminate="{x:Bind ViewModel.RuntimeProgressIndeterminate, Mode=OneWay}" />
+                            </StackPanel>
+                            <!-- The honest next step: what the runtime download
+                                 actually did (including "the EULA page is open
+                                 in your browser — the install is yours"). -->
+                            <TextBlock Text="{x:Bind ViewModel.RecoveryStatusText, Mode=OneWay}"
+                                       Visibility="{x:Bind ViewModel.ShowRecoveryStatus, Mode=OneWay}"
+                                       FontSize="12"
+                                       IsTextSelectionEnabled="True"
+                                       TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- ============ Page 2: starter model selection ============ -->
+                <StackPanel Spacing="16" MaxWidth="800" VerticalAlignment="Center"
+                            Visibility="{x:Bind ViewModel.ShowModelPage, Mode=OneWay}">
+                    <StackPanel Spacing="4" Margin="4,0,0,0">
+                        <TextBlock Text="{x:Bind ViewModel.StatusText, Mode=OneWay}"
+                                   Style="{ThemeResource SubtitleTextBlockStyle}"
+                                   TextWrapping="Wrap" />
+                        <TextBlock Text="{x:Bind ViewModel.DetailText, Mode=OneWay}"
+                                   FontSize="12"
+                                   Opacity="0.6"
+                                   TextWrapping="WrapWholeWords" />
+                    </StackPanel>
+
+                    <ProgressBar Height="4"
+                                 AutomationProperties.Name="Loading starter models"
+                                 IsIndeterminate="{x:Bind ViewModel.ShowLoadingCards, Mode=OneWay}"
+                                 Visibility="{x:Bind ViewModel.ShowLoadingCards, Mode=OneWay}" />
+
+                    <!-- Keep the error with the step it describes. The body
+                         scrolls independently of the retry/skip buttons. -->
+                    <Border Style="{StaticResource CardBorder}"
+                            Visibility="{x:Bind ViewModel.ShowModelRetry, Mode=OneWay}">
+                        <ContentControl Content="{x:Bind ViewModel}"
+                                        HorizontalContentAlignment="Stretch"
+                                        ContentTemplate="{StaticResource FailureMessage}" />
+                    </Border>
+
+                    <Grid ColumnSpacing="12"
+                          RowSpacing="12"
+                          Visibility="{x:Bind ViewModel.ShowCards, Mode=OneWay}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid.Resources>
+                            <DataTemplate x:Key="ModelCardTemplate" x:DataType="cards:OnboardingModelCard">
+                                <Border HorizontalAlignment="Stretch"
+                                        Padding="14,12"
+                                        CornerRadius="12"
+                                        Style="{StaticResource CardBorder}">
+                                    <Grid RowSpacing="6">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+
+                                        <Grid Grid.Row="0" ColumnSpacing="10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Border Width="36" Height="36"
+                                                    CornerRadius="8"
+                                                    Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}">
+                                                <Image Tag="{x:Bind}"
+                                                       Loaded="ResolveCardLogo"
+                                                       ActualThemeChanged="ResolveCardLogo"
+                                                       Width="24" Height="24"
+                                                       Margin="6"
+                                                       Stretch="Uniform" />
+                                            </Border>
+                                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                                <TextBlock Text="{x:Bind Brand}"
+                                                           FontSize="11"
+                                                           Opacity="0.5"
+                                                           TextWrapping="NoWrap"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{x:Bind Name}"
+                                                           FontSize="15"
+                                                           FontWeight="SemiBold"
+                                                           TextWrapping="NoWrap"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <TextBlock Grid.Row="1"
+                                                   Text="{x:Bind Description}"
+                                                   FontSize="12"
+                                                   Opacity="0.6"
+                                                   TextWrapping="WrapWholeWords"
+                                                   MaxLines="2"
+                                                   MinHeight="32"
+                                                   TextTrimming="CharacterEllipsis" />
+
+                                        <Grid Grid.Row="2"
+                                              ColumnSpacing="8"
+                                              RowSpacing="4">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Grid.Row="0" Grid.Column="0"
+                                                       Text="Parameters" FontSize="11" Opacity="0.5" />
+                                            <TextBlock Grid.Row="0" Grid.Column="1"
+                                                       Text="{x:Bind Parameters}" FontSize="11" />
+                                            <TextBlock Grid.Row="1" Grid.Column="0"
+                                                       Text="Size" FontSize="11" Opacity="0.5" />
+                                            <TextBlock Grid.Row="1" Grid.Column="1"
+                                                       Text="{x:Bind Size}" FontSize="11" />
+                                            <TextBlock Grid.Row="2" Grid.Column="0"
+                                                       Text="Quantization" FontSize="11" Opacity="0.5"
+                                                       VerticalAlignment="Center" />
+                                            <Border Grid.Row="2" Grid.Column="1"
+                                                    HorizontalAlignment="Left"
+                                                    Padding="8,1"
+                                                    CornerRadius="4"
+                                                    Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                                    BorderThickness="1">
+                                                <TextBlock Text="{x:Bind Quant}"
+                                                           FontSize="11"
+                                                           FontWeight="SemiBold" />
+                                            </Border>
+                                        </Grid>
+
+                                        <Button Grid.Row="4"
+                                                Style="{ThemeResource AccentButtonStyle}"
+                                                AutomationProperties.Name="{x:Bind DownloadButtonName}"
+                                                Tag="{x:Bind}"
+                                                Click="SelectCard_Click"
+                                                HorizontalAlignment="Stretch"
+                                                MinHeight="30">
+                                            <StackPanel Orientation="Horizontal"
+                                                        Spacing="6"
+                                                        HorizontalAlignment="Center">
+                                                <FontIcon Glyph="&#xE896;" FontSize="14" />
+                                                <TextBlock Text="Download &amp; load" />
+                                            </StackPanel>
+                                        </Button>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </Grid.Resources>
+
+                        <ContentControl Grid.Row="0" Grid.Column="0"
+                                        Content="{x:Bind ViewModel.Card0, Mode=OneWay}"
+                                        ContentTemplate="{StaticResource ModelCardTemplate}"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="{x:Bind ViewModel.HasCard0, Mode=OneWay}" />
+                        <ContentControl Grid.Row="0" Grid.Column="1"
+                                        Content="{x:Bind ViewModel.Card1, Mode=OneWay}"
+                                        ContentTemplate="{StaticResource ModelCardTemplate}"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="{x:Bind ViewModel.HasCard1, Mode=OneWay}" />
+                        <ContentControl Grid.Row="1" Grid.Column="0"
+                                        Content="{x:Bind ViewModel.Card2, Mode=OneWay}"
+                                        ContentTemplate="{StaticResource ModelCardTemplate}"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="{x:Bind ViewModel.HasCard2, Mode=OneWay}" />
+                        <ContentControl Grid.Row="1" Grid.Column="1"
+                                        Content="{x:Bind ViewModel.Card3, Mode=OneWay}"
+                                        ContentTemplate="{StaticResource ModelCardTemplate}"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="{x:Bind ViewModel.HasCard3, Mode=OneWay}" />
+                    </Grid>
+
+                    <!-- Keep the shortcut guide available after a fast or
+                         cached load, when progress may never have painted. -->
+                    <Border Style="{StaticResource CardBorder}"
+                            Visibility="{x:Bind ViewModel.ShowOverlay, Mode=OneWay}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="2*" />
+                                <ColumnDefinition Width="3*" />
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0"
+                                    CornerRadius="6"
+                                    Padding="8"
+                                    Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}">
+                                <Image Source="ms-appx:///Assets/overlay_streaming.gif"
+                                       MaxWidth="300"
+                                       Stretch="Uniform" />
+                            </Border>
+                            <StackPanel Grid.Column="1"
+                                        Spacing="8"
+                                        VerticalAlignment="Center">
+                                <TextBlock Text="Chat shortcut"
+                                           FontSize="14"
+                                           FontWeight="SemiBold" />
+                                <TextBlock FontSize="12"
+                                           Opacity="0.75"
+                                           TextWrapping="WrapWholeWords">
+                                    <Run Text="With a model loaded, press " />
+                                    <Run Text="Alt+Space" FontWeight="SemiBold" />
+                                    <Run Text=" to open chat from anywhere. Press " />
+                                    <Run Text="Esc" FontWeight="SemiBold" />
+                                    <Run Text=" to dismiss it." />
+                                </TextBlock>
+                                <StackPanel Spacing="6"
+                                            Visibility="{x:Bind ViewModel.ShowModelProgress, Mode=OneWay}">
+                                    <TextBlock Text="{x:Bind ViewModel.ModelProgressText, Mode=OneWay}"
+                                               FontSize="12"
+                                               Opacity="0.75" />
+                                    <ProgressBar Height="4"
+                                                 Value="{x:Bind ViewModel.ModelProgressPercent, Mode=OneWay}"
+                                                 IsIndeterminate="{x:Bind ViewModel.ModelProgressIndeterminate, Mode=OneWay}" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
+
+        <!-- ============ Footer: setup error + actions ============ -->
+        <Rectangle Grid.Row="2"
+                   Height="1"
+                   Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+        <StackPanel Grid.Row="3"
+                    Spacing="8"
+                    Padding="32,8,32,12">
+            <!-- Long process output or server errors must never push the
+                 recovery actions off screen. Keep the whole message copyable. -->
+            <Grid Visibility="{x:Bind ViewModel.ShowServerPage, Mode=OneWay}">
+                <ScrollViewer x:Name="ErrorScroller"
+                              MaxHeight="128"
+                              HorizontalScrollBarVisibility="Disabled"
+                              HorizontalScrollMode="Disabled"
+                              VerticalScrollBarVisibility="Auto"
+                              Visibility="{x:Bind ViewModel.HasError, Mode=OneWay}">
+                    <ContentControl Content="{x:Bind ViewModel}"
+                                    HorizontalContentAlignment="Stretch"
+                                    ContentTemplate="{StaticResource FailureMessage}" />
+                </ScrollViewer>
+            </Grid>
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Button Grid.Column="0"
+                        Visibility="{x:Bind ViewModel.ShowSkipModel, Mode=OneWay}"
+                        Click="SkipModel_Click"
+                        ToolTipService.ToolTip="Set up a model later">
+                    <TextBlock Text="Skip model setup" TextWrapping="Wrap" TextAlignment="Center" />
+                </Button>
+                <Button Grid.Column="1"
+                        HorizontalAlignment="Right"
+                        Visibility="{x:Bind ViewModel.ShowChooseDifferentModel, Mode=OneWay}"
+                        Click="ChooseDifferentModel_Click"
+                        ToolTipService.ToolTip="Back to the model list — pick a different one">
+                    <TextBlock Text="Choose a different model" TextWrapping="Wrap" TextAlignment="Center" />
+                </Button>
+                <Button Grid.Column="2"
+                        Content="Finish"
+                        Style="{ThemeResource AccentButtonStyle}"
+                        Visibility="{x:Bind ViewModel.ShowCompletion, Mode=OneWay}"
+                        Click="Finish_Click" />
+                <Button Grid.Column="2"
+                        Content="Try again"
+                        Style="{ThemeResource AccentButtonStyle}"
+                        Visibility="{x:Bind ViewModel.ShowModelRetry, Mode=OneWay}"
+                        Click="RetryModel_Click"
+                        ToolTipService.ToolTip="Retry the failed step" />
+                <Button Grid.ColumnSpan="3"
+                        HorizontalAlignment="Right"
+                        Content="{x:Bind ViewModel.PrimaryActionText, Mode=OneWay}"
+                        Style="{ThemeResource AccentButtonStyle}"
+                        IsEnabled="{x:Bind ViewModel.CanRunPrimaryAction, Mode=OneWay}"
+                        Visibility="{x:Bind ViewModel.ShowPrimaryAction, Mode=OneWay}"
+                        Click="PrimaryAction_Click"
+                        ToolTipService.ToolTip="Continue the llama.cpp setup" />
+            </Grid>
+        </StackPanel>
+    </Grid>
+</Window>

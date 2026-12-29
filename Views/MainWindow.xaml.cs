@@ -2550,6 +2550,11 @@ namespace LlamaApp.Views
         /// </summary>
         private void ServerRestart_Click(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
         {
+            // First-run setup owns the server while it is open or still
+            // draining after close: bring it forward instead of racing its
+            // installer/StartServer with a manual relaunch.
+            if ((App.Current as App)?.TryActivateOnboarding() == true)
+                return;
             Log.Info("manual server relaunch requested");
             _ = RelaunchServerAsync();
 
