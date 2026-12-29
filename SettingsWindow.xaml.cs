@@ -10,7 +10,7 @@ namespace LlamaApp
     /// after the Windows 11 Settings app: a left NavigationView with three
     /// pages — General (launch at startup, local models cache), Identity
     /// (Hugging Face token) and Llama (server port, listen address, idle model
-    /// unload, KV cache quantization, custom serve arguments, per-model
+    /// unload, KV cache quantization, agent mode, custom serve arguments, per-model
     /// overrides). Saves
     /// to <see cref="Settings"/> on Save; discards on Cancel.
     /// </summary>
@@ -142,6 +142,9 @@ namespace LlamaApp
             ModelsMaxBox.Value = s.MaxLoadedModels;
             SelectComboBoxTag(KvCacheKBox, s.CacheTypeK, "f16");
             SelectComboBoxTag(KvCacheVBox, s.CacheTypeV, "f16");
+            // Indeterminate only until a malformed legacy command is fixed
+            // or the user explicitly chooses a mode.
+            AgentModeBox.IsChecked = s.SavedAgentMode;
             CustomArgsBox.Text = s.CustomServeArguments ?? "";
             CustomArgsErrorText.Text = "";
             CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
@@ -585,6 +588,20 @@ namespace LlamaApp
         private async void Save_Click(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
         {
             var s = Settings.Current;
+            (string Arguments, bool Enabled) serve;
+            try
+            {
+                serve = s.ValidateServeSettings(CustomArgsBox.Text, AgentModeBox.IsChecked);
+                CustomArgsErrorText.Text = "";
+                CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+            }
+            catch (FormatException ex)
+            {
+                CustomArgsErrorText.Text = ex.Message;
+                CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+                return;
+            }
+
             s.HuggingFaceToken = TokenBox.Password;
             s.CacheDirectory = CacheBox.Text.Trim();
 
@@ -617,7 +634,11 @@ namespace LlamaApp
                         "Devices on your network will be able to reach the llama server. " +
                         "Llama protects it with an API key — copy it from the lock icon " +
                         "in the Llama flyout's footer if the WebUI asks — but anyone who learns the key " +
-                        "can load, run and delete your models. Continue?");
+                        "can load, run and delete your models. " +
+                        (serve.Enabled
+                            ? "Agent Mode also enables built-in tools and the CORS proxy. "
+                            : "") +
+                        "Continue?");
                 }
                 catch (Exception ex)
                 {
@@ -666,25 +687,8 @@ namespace LlamaApp
             s.CacheTypeK = (KvCacheKBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "f16";
             s.CacheTypeV = (KvCacheVBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "f16";
 
-            // Validate the free-form serve arguments before saving: an open
-            // quote or a reserved flag (managed by the app — e.g. --host,
-            // --port, --api-key) would otherwise only surface as a launch
-            // failure after the user has already closed the window.
-            try
-            {
-                var tokens = Common.ArgumentTokenizer.Tokenize(CustomArgsBox.Text);
-                if (Common.ServeArgumentPolicy.Validate(tokens) is { } reservedError)
-                    throw new FormatException(reservedError);
-                CustomArgsErrorText.Text = "";
-                CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
-            }
-            catch (FormatException ex)
-            {
-                CustomArgsErrorText.Text = ex.Message;
-                CustomArgsErrorText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
-                return;
-            }
-            s.CustomServeArguments = CustomArgsBox.Text.Trim();
+            s.CustomServeArguments = serve.Arguments;
+            s.AgentModeEnabled = serve.Enabled;
 
             // Apply the startup preference to the OS (create/delete the .lnk)
             // and mirror it into settings.json as a hint for the checkbox on

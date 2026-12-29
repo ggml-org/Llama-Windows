@@ -20,28 +20,34 @@ public static class ArgumentTokenizer
     /// callers surface that as a validation error instead of launching.
     /// </summary>
     public static IReadOnlyList<string> Tokenize(string? text)
+        => Tokenize(text, null);
+
+    // Source ranges let settings migrations remove a flag without having
+    // to re-quote user input (notably Windows paths and empty arguments).
+    internal static IReadOnlyList<string> Tokenize(string? text, List<Range>? ranges)
     {
         var tokens = new List<string>();
         if (string.IsNullOrEmpty(text)) return tokens;
 
         var current = new StringBuilder();
-        var hasCurrent = false;
+        var start = -1;
 
         for (var i = 0; i < text.Length; i++)
         {
             var c = text[i];
             if (char.IsWhiteSpace(c))
             {
-                if (hasCurrent)
+                if (start >= 0)
                 {
                     tokens.Add(current.ToString());
+                    ranges?.Add(start..i);
                     current.Clear();
-                    hasCurrent = false;
+                    start = -1;
                 }
                 continue;
             }
 
-            hasCurrent = true;
+            if (start < 0) start = i;
             if (c is '"' or '\'')
             {
                 i = ReadQuoted(text, i, c, current);
@@ -51,7 +57,11 @@ public static class ArgumentTokenizer
             current.Append(c);
         }
 
-        if (hasCurrent) tokens.Add(current.ToString());
+        if (start >= 0)
+        {
+            tokens.Add(current.ToString());
+            ranges?.Add(start..text.Length);
+        }
         return tokens;
     }
 
