@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
@@ -173,9 +174,17 @@ public static partial class FitParamsQuery
         {
             await proc.WaitForExitAsync(timeout.Token);
         }
-        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            try { proc.Kill(entireProcessTree: true); } catch { /* best-effort */ }
+            // Disposing Process does not stop it; leaving the details view must
+            // release the probe just like its timeout does.
+            try { proc.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { /* Process already exited. */ }
+            catch (Win32Exception ex)
+            {
+                Log.Warn(ex, "Failed to terminate fit-params probe process");
+            }
+            cancel.ThrowIfCancellationRequested();
             return null;
         }
 
