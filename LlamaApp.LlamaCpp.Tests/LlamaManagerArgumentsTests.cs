@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using LlamaApp.Llama;
 using Xunit;
 
@@ -18,13 +19,47 @@ namespace LlamaApp.LlamaCpp.Tests;
 public sealed class LlamaManagerArgumentsTests
 {
     [Fact]
-    public void BuildServeArguments_AlwaysStartsWithServeHostPortAndJinja()
+    public void BuildServeArguments_AlwaysStartsWithServeHostPortJinjaAndAgent()
     {
         var args = LlamaManager.BuildServeArguments(9931, "0.0.0.0", -1, 0, null, null, null, null);
 
         Assert.Equal(
-            new[] { "serve", "--host", "0.0.0.0", "--port", "9931", "--jinja" },
-            args.Take(6));
+            new[] { "serve", "--host", "0.0.0.0", "--port", "9931", "--jinja", "--agent" },
+            args.Take(7));
+    }
+
+    [Fact]
+    public void BuildServeArguments_OmitsAgent_WhenDisabled()
+    {
+        var args = LlamaManager.BuildServeArguments(
+            9931, "127.0.0.1", -1, 0, null, null, null, null, agentModeEnabled: false);
+
+        Assert.DoesNotContain("--agent", args);
+    }
+
+    [Theory]
+    [InlineData(true, "0")]
+    [InlineData(false, "1")]
+    public void ApplyServeArguments_StripsInheritedAgentEnvAndMatchesAgentFlag(
+        bool agentModeEnabled, string inheritedValue)
+    {
+        // ProcessStartInfo.Environment starts as a copy of the parent
+        // environment; setting the entry here simulates an inherited
+        // LLAMA_ARG_AGENT without mutating the test process's environment.
+        var psi = new ProcessStartInfo { UseShellExecute = false };
+        psi.Environment["LLAMA_ARG_AGENT"] = inheritedValue;
+        psi.Environment["UNRELATED"] = "keep";
+
+        var args = LlamaManager.BuildServeArguments(
+            9931, "127.0.0.1", -1, 0, null, null, null, null,
+            agentModeEnabled: agentModeEnabled);
+
+        LlamaManager.ApplyServeArguments(psi, args);
+
+        Assert.Equal(args, psi.ArgumentList);
+        Assert.Equal(agentModeEnabled, psi.ArgumentList.Contains("--agent"));
+        Assert.False(psi.Environment.ContainsKey("LLAMA_ARG_AGENT"));
+        Assert.Equal("keep", psi.Environment["UNRELATED"]);
     }
 
     [Fact]
@@ -158,7 +193,7 @@ public sealed class LlamaManagerArgumentsTests
         Assert.True(flagIndex >= 0);
         Assert.Equal(@"C:\Users\me\AppData\Local\Llama\models", args[flagIndex + 1]);
         // App-owned block: sits with the other built-ins, before the custom tail.
-        Assert.True(flagIndex < args.IndexOf("--jinja") + 2);
+        Assert.True(flagIndex < args.IndexOf("--models-max"));
     }
 
     [Fact]

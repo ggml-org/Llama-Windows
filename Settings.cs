@@ -179,6 +179,20 @@ public sealed class Settings
     /// </summary>
     public string CustomServeArguments { get; set; } = "";
 
+    /// <summary>Pass --agent when Llama starts the server. Adopted servers are unaffected.</summary>
+    [JsonIgnore]
+    public bool AgentModeEnabled
+    {
+        get => SavedAgentMode ?? true;
+        set => SavedAgentMode = value;
+    }
+
+    // Only malformed legacy arguments leave the choice unresolved. Omit
+    // the field on unrelated saves so a restart doesn't cancel migration.
+    [JsonInclude, JsonPropertyName(nameof(AgentModeEnabled))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal bool? SavedAgentMode { get; set; } = true;
+
     /// <summary>
     /// Whether Llama should launch automatically when the user signs in to
     /// Windows. The authoritative state is the presence of the startup
@@ -243,12 +257,7 @@ public sealed class Settings
                 // One parse: deserialization and the legacy-secret migration
                 // read from the same JsonDocument.
                 using var doc = JsonDocument.Parse(json);
-                var s = doc.RootElement.Deserialize(SettingsJsonContext.Default.Settings);
-                if (s != null)
-                {
-                    RestoreSecrets(s, doc.RootElement);
-                    return s;
-                }
+                if (Deserialize(doc.RootElement) is { } settings) return settings;
             }
         }
         catch (Exception ex)
@@ -258,6 +267,46 @@ public sealed class Settings
             Common.Log.Warn(ex, "settings load failed; using defaults");
         }
         return new Settings();
+    }
+
+    internal static Settings? Deserialize(JsonElement root)
+    {
+        var settings = root.Deserialize(SettingsJsonContext.Default.Settings);
+        if (settings is null) return null;
+        RestoreSecrets(settings, root);
+
+        // These flags were legal in custom arguments until the checkbox
+        // took ownership. Only migrate files that predate the setting.
+        if (!root.TryGetProperty(nameof(AgentModeEnabled), out _))
+        {
+            try
+            {
+                if (Common.ServeArgumentPolicy.ExtractAgentMode(settings.CustomServeArguments) is { } mode)
+                    (settings.CustomServeArguments, settings.AgentModeEnabled) = mode;
+            }
+            catch (FormatException)
+            {
+                // Retry after the user fixes the quote in the editor.
+                settings.SavedAgentMode = null;
+            }
+        }
+        return settings;
+    }
+
+    // Resolve the editor values before changing live settings or confirming
+    // network exposure. An explicit checkbox choice wins over a recovered flag.
+    internal (string Arguments, bool Enabled) ValidateServeSettings(string text, bool? choice)
+    {
+        if (SavedAgentMode is null && Common.ServeArgumentPolicy.ExtractAgentMode(text) is { } mode)
+        {
+            text = mode.Arguments;
+            choice ??= mode.Enabled;
+        }
+
+        var tokens = Common.ArgumentTokenizer.Tokenize(text);
+        if (Common.ServeArgumentPolicy.Validate(tokens) is { } error)
+            throw new FormatException(error);
+        return (text.Trim(), choice ?? AgentModeEnabled);
     }
 
     /// <summary>

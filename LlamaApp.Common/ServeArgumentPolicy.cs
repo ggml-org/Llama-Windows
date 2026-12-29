@@ -14,11 +14,16 @@ namespace LlamaApp.Common;
 /// </summary>
 public static class ServeArgumentPolicy
 {
+    private static readonly string[] AgentOn = ["--agent", "-ag"];
+    // llama.cpp accepts underscores in long options.
+    private static readonly string[] AgentSwitches = [.. AgentOn, "--no-agent", "--no_agent", "-no-ag"];
+
     /// <summary>
     /// Flags the app sets itself and refuses in custom arguments. <c>--host</c>
     /// and <c>--port</c> define the reachable endpoint; <c>--api-key</c> the
     /// app-managed auth; <c>--models-preset</c> the per-model context file;
-    /// <c>--models-dir</c> the "Open With" local-models folder; the
+    /// <c>--models-dir</c> the "Open With" local-models folder; <c>--agent</c>
+    /// (and its negation/alias) the app-managed agent-mode setting; the
     /// <c>--ssl*</c> flags change the transport (and would break the
     /// loopback client's assumptions).
     ///
@@ -31,20 +36,27 @@ public static class ServeArgumentPolicy
     /// file-based counterpart — so a custom-args copy of any of them is
     /// refused (matching <see cref="SecretFlags"/>).</para>
     /// </summary>
-    public static readonly IReadOnlyList<string> ReservedFlags = new[]
-    {
+    public static readonly IReadOnlyList<string> ReservedFlags =
+    [
         "--host",
         "--port",
         "--api-key",
         "--api-key-file",
         "--models-preset",
         "--models-dir",
+        .. AgentSwitches,
         "--ssl",
         "--ssl-key-file",
         "--ssl-cert-file",
         "--hf-token",
         "--ssl-key-pass",
-    };
+    ];
+
+    /// <summary>Migrate pre-checkbox agent switches; the last switch wins.</summary>
+    public static (string Arguments, bool Enabled)? ExtractAgentMode(string? text)
+        => ServeArgumentCleaner.Extract(text, AgentSwitches, takesValue: false) is { } match
+            ? (match.Arguments, AgentOn.Contains(match.Flag))
+            : null;
 
     /// <summary>Flags whose value must never be written to the log.</summary>
     public static readonly IReadOnlyList<string> SecretFlags = new[]
@@ -68,9 +80,17 @@ public static class ServeArgumentPolicy
     /// <summary>The first reserved flag present, matched as <c>--flag</c> or <c>--flag=value</c> (case-insensitive).</summary>
     public static string? FindReservedFlag(IReadOnlyList<string> tokens)
     {
-        foreach (var token in tokens)
+        for (int i = 0; i < tokens.Count; i++)
+        {
             foreach (var flag in ReservedFlags)
-                if (IsFlag(token, flag)) return flag;
+            {
+                if (!IsFlag(tokens[i], flag)) continue;
+                // Only agent switches allow literal uses. Never relax the
+                // existing endpoint, authentication or secret restrictions.
+                if (AgentSwitches.Contains(flag) && ServeArgumentCleaner.IsTextValue(tokens, i)) break;
+                return flag;
+            }
+        }
         return null;
     }
 

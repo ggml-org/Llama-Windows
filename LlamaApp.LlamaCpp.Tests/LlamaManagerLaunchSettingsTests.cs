@@ -25,10 +25,10 @@ public sealed class LlamaManagerLaunchSettingsTests
 
     private static LlamaManager.LaunchSettings Baseline() => new(
         9931, ListenAddresses.Localhost, null, @"C:\cache", "hf-token",
-        300, 2, "q8_0", "f16", "--verbose");
+        300, 2, "q8_0", "f16", "--verbose", true);
 
     private static LlamaManager.LaunchSettings CurrentBaseline() => new(
-        45931, ListenAddresses.Localhost, null, null, null, -1, 0, "f16", "f16", null);
+        45931, ListenAddresses.Localhost, null, null, null, -1, 0, "f16", "f16", null, true);
 
     private static void Reset() => Manager.ApplyLaunchSettings(CurrentBaseline());
 
@@ -65,10 +65,23 @@ public sealed class LlamaManagerLaunchSettingsTests
             CacheTypeK = "q4_0",
             CacheTypeV = "q8_0",
             CustomServeArguments = "--flash-attn",
+            AgentModeEnabled = false,
         };
 
         Assert.True(LlamaManager.LaunchDiffers(Baseline(), next));
         Assert.False(LlamaManager.EndpointDiffers(Baseline(), next));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void AgentModeChange_IsNotAnEndpointChange(bool from, bool to)
+    {
+        var previous = Baseline() with { AgentModeEnabled = from };
+        var next = Baseline() with { AgentModeEnabled = to };
+
+        Assert.True(LlamaManager.LaunchDiffers(previous, next));
+        Assert.False(LlamaManager.EndpointDiffers(previous, next));
     }
 
     [Theory]
@@ -108,6 +121,23 @@ public sealed class LlamaManagerLaunchSettingsTests
         Assert.True(changed);
         Assert.Equal(600, Manager.IdleUnloadSeconds);
         Assert.Equal("q8_0", Manager.CacheTypeK);
+        Assert.Equal(45931, Manager.ServerPort);
+        Assert.Equal(ListenAddresses.Localhost, Manager.ListenAddress);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void AgentModeChange_AppliesWithoutTouchingTheEndpoint(bool from, bool to)
+    {
+        Reset();
+        Manager.ApplyLaunchSettings(CurrentBaseline() with { AgentModeEnabled = from });
+        Assert.Equal(from, Manager.AgentModeEnabled);
+
+        var changed = Manager.ApplyLaunchSettings(CurrentBaseline() with { AgentModeEnabled = to });
+
+        Assert.True(changed);
+        Assert.Equal(to, Manager.AgentModeEnabled);
         Assert.Equal(45931, Manager.ServerPort);
         Assert.Equal(ListenAddresses.Localhost, Manager.ListenAddress);
     }

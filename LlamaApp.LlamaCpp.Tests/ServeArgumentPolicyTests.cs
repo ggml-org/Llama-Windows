@@ -30,6 +30,11 @@ public sealed class ServeArgumentPolicyTests
     [InlineData("--api-key-file")]
     [InlineData("--models-preset")]
     [InlineData("--models-dir")]
+    [InlineData("--agent")]
+    [InlineData("--no-agent")]
+    [InlineData("--no_agent")]
+    [InlineData("-ag")]
+    [InlineData("-no-ag")]
     [InlineData("--ssl")]
     [InlineData("--ssl-key-file")]
     [InlineData("--ssl-cert-file")]
@@ -72,9 +77,49 @@ public sealed class ServeArgumentPolicyTests
     [InlineData("my--host")]
     [InlineData("--api-keys")]
     [InlineData("--hostfile")]
+    [InlineData("--agentic")]
     public void LookalikeTokens_AreNotRejected(string token)
     {
         Assert.Null(ServeArgumentPolicy.Validate(Tokens(token, "value")));
+    }
+
+    [Theory]
+    [InlineData("--alias --agent")]
+    [InlineData("-a '-no-ag'")]
+    [InlineData("--reverse-prompt \"--no-agent\"")]
+    [InlineData("--chat_template --no_agent")]
+    [InlineData("--path -ag")]
+    public void FlagShapedTextValues_AreNeitherMigratedNorRejected(string text)
+    {
+        Assert.Null(ServeArgumentPolicy.ExtractAgentMode(text));
+        Assert.Null(ServeArgumentPolicy.Validate(ArgumentTokenizer.Tokenize(text)));
+    }
+
+    [Theory]
+    [InlineData("--threads 4 --agent --flash-attn", "--threads 4 --flash-attn", true)]
+    [InlineData("--threads 4 --no-agent\r\n--verbose", "--threads 4\r\n--verbose", false)]
+    [InlineData("--threads 4\n--agent\n--verbose", "--threads 4\n--verbose", true)]
+    [InlineData("--alias --agent --no-agent --verbose", "--alias --agent --verbose", false)]
+    [InlineData("--alias --no-agent --agent", "--alias --no-agent", true)]
+    [InlineData("--alias --alias --no-agent", "--alias --alias", false)]
+    [InlineData("--verbose --agent -no-ag --jinja", "--verbose --jinja", false)]
+    public void AgentSwitches_AreDistinctFromOptionValues(string text, string expected, bool enabled)
+    {
+        Assert.NotNull(ServeArgumentPolicy.Validate(ArgumentTokenizer.Tokenize(text)));
+        var mode = ServeArgumentPolicy.ExtractAgentMode(text);
+        Assert.NotNull(mode);
+        Assert.Equal(expected, mode.Value.Arguments);
+        Assert.Equal(enabled, mode.Value.Enabled);
+        Assert.Null(ServeArgumentPolicy.Validate(ArgumentTokenizer.Tokenize(mode.Value.Arguments)));
+    }
+
+    [Theory]
+    [InlineData("--host")]
+    [InlineData("--api-key")]
+    [InlineData("--models-dir")]
+    public void TextValues_DoNotRelaxOtherReservedFlags(string reserved)
+    {
+        Assert.Equal(reserved, ServeArgumentPolicy.FindReservedFlag(Tokens("--alias", reserved)));
     }
 
     [Fact]
