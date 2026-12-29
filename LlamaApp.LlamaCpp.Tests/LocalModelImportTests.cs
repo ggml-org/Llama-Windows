@@ -212,6 +212,17 @@ public sealed class LocalModelImportTests : IDisposable
     }
 
     [Fact]
+    public void CollectModelFiles_LeavesSidecarsOfAnotherModelBehind()
+    {
+        var main = WriteSource("Text-14B-Q4_K_M.gguf");
+        Sidecar("Vision-8B-Q4_K_M.gguf");
+        Sidecar("mmproj-Vision-8B-F16.gguf");
+        Sidecar("mtp-Vision-8B-Q4_K_M.gguf");
+
+        Assert.Equal(new[] { main }, LocalModelImport.CollectModelFiles(main));
+    }
+
+    [Fact]
     public void CollectModelFiles_KeepsOneDraftSidecar()
     {
         var main = WriteSource("model.gguf");

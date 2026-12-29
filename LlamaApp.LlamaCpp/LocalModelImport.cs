@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using LlamaApp.Common;
 
 namespace LlamaApp.Llama;
@@ -96,11 +97,12 @@ public static class LocalModelImport
     /// <summary>
     /// The <c>.gguf</c> files that make up the opened model: the main file,
     /// plus the sidecars llama.cpp would auto-match in a models-dir
-    /// subdirectory — at most one <c>mmproj</c> (preferring one whose name
-    /// carries the model's quant tag, llama.cpp keeps exactly one), at most
-    /// one draft companion, and every shard of a multi-shard set. Names keep
-    /// their original forms — the scanner's mmproj/draft/shard rules match
-    /// on names.
+    /// subdirectory — at most one <c>mmproj</c> (preferring one named after the
+    /// model, then one whose name carries its quant tag, llama.cpp keeps
+    /// exactly one), at most one draft companion, and every shard of a
+    /// multi-shard set. Sidecars of another model in the same folder are left
+    /// out. Names keep their original forms — the scanner's mmproj/draft/shard
+    /// rules match on names.
     /// </summary>
     internal static IReadOnlyList<string> CollectModelFiles(string mainFile)
     {
@@ -113,8 +115,14 @@ public static class LocalModelImport
 
         var result = new List<string> { mainFile };
         string? mmproj = null;
+        var mmprojRank = 0;
         string? draft = null;
+        var isDraftNamedAfterMain = false;
         var shards = new List<string>();
+        var otherModels = Directory.EnumerateFiles(dir, "*.gguf")
+            .Where(f => !IsSidecarName(Path.GetFileName(f)) &&
+                        !string.Equals(Path.GetFileName(f), Path.GetFileName(mainFile), StringComparison.OrdinalIgnoreCase))
+            .ToList();
 
         // Deterministic order: directory enumeration order is filesystem-
         // dependent, and the "first wins" tie-breaks must not be.
@@ -125,27 +133,36 @@ public static class LocalModelImport
             if (string.Equals(name, Path.GetFileName(mainFile), StringComparison.OrdinalIgnoreCase))
                 continue;
 
+            var isNamedAfterMain = IsSidecarName(name) && SidecarNames(file, mainFile);
+            if (IsSidecarName(name) && !isNamedAfterMain && BelongsToAnotherModel(file, mainFile, otherModels))
+                continue;
+
             if (IsMmprojName(name))
             {
                 // One mmproj per import — llama.cpp's scanner keeps exactly
-                // one. The first wins, but a quant-matching one (same
+                // one. The first wins, but one named after the model displaces
+                // one that isn't and, after that, a quant-matching one (same
                 // -Q4_K_M-style tag as the model) displaces a non-matching
                 // incumbent, so the right projector pairs with the right
                 // model when a folder holds several quants of one family.
-                if (mmproj is null ||
-                    (QuantTagMatches(name, quantStem) && !QuantTagMatches(mmproj, quantStem)))
+                var rank = (isNamedAfterMain ? 2 : 0) + (QuantTagMatches(name, quantStem) ? 1 : 0);
+                if (mmproj is null || rank > mmprojRank)
                 {
                     mmproj = file;
+                    mmprojRank = rank;
                 }
                 continue;
             }
 
-            if (DraftPrefixes.Any(p => name.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+            if (IsDraftName(name))
             {
                 // The scanner keeps the first draft sidecar found; order by
-                // name for determinism.
-                if (draft is null || string.CompareOrdinal(name, Path.GetFileName(draft)) < 0)
+                // name for determinism, after one named after the model.
+                if (draft is null || (isNamedAfterMain && !isDraftNamedAfterMain))
+                {
                     draft = file;
+                    isDraftNamedAfterMain = isNamedAfterMain;
+                }
                 continue;
             }
 
@@ -166,6 +183,51 @@ public static class LocalModelImport
 
     private static bool IsMmprojName(string fileName)
         => fileName.Contains("mmproj", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsDraftName(string fileName)
+        => DraftPrefixes.Any(p => fileName.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsSidecarName(string fileName) => IsMmprojName(fileName) || IsDraftName(fileName);
+
+    /// <summary>
+    /// Whether a sidecar that isn't named after <paramref name="mainFile"/> was
+    /// made for one of <paramref name="otherModels"/>. A projector named after
+    /// another model is still shared with a variant of it (same architecture,
+    /// matching width). Many are just called <c>mmproj-F16.gguf</c>: those go by
+    /// width, because llama.cpp fails the load when it doesn't match. With no
+    /// evidence the sidecar still pairs.
+    /// </summary>
+    private static bool BelongsToAnotherModel(string sidecar, string mainFile, List<string> otherModels)
+    {
+        if (otherModels.Count == 0) return false;
+
+        var named = otherModels.Where(m => SidecarNames(sidecar, m)).ToList();
+        if (!IsMmprojPath(sidecar) ||
+            GgufMetadata.ReadProjectionInfo(sidecar) is not { } projector ||
+            GgufMetadata.ReadProjectionInfo(mainFile) is not { } main)
+            return named.Count > 0;
+
+        if (named.Count > 0)
+            return projector.Width != main.Width ||
+                   !named.Any(m => GgufMetadata.ReadProjectionInfo(m)?.Architecture == main.Architecture);
+
+        return projector.Width != main.Width &&
+               otherModels.Any(m => GgufMetadata.ReadProjectionInfo(m)?.Width == projector.Width);
+    }
+
+    /// <summary>Whether a sidecar's name, minus its marker and quant tag,
+    /// appears as whole words in the model's name
+    /// (<c>mtp-gemma-4-12B-it-Q8_0</c> → <c>gemma-4-12B-it-qat-UD-Q4_K_XL</c>).</summary>
+    private static bool SidecarNames(string sidecar, string model)
+    {
+        var name = Regex.Replace(Path.GetFileNameWithoutExtension(sidecar),
+            "^(mtp|dspark|dflash)-|mmproj", "-", RegexOptions.IgnoreCase).Trim('-', '_', '.');
+        name = Regex.Replace(name, @"(^|[-_.])(I?Q\d\w*|BF16|F16|F32)$", "", RegexOptions.IgnoreCase);
+        return name.Length > 0 && Words(Path.GetFileNameWithoutExtension(model))
+            .Contains(Words(name), StringComparison.OrdinalIgnoreCase);
+
+        static string Words(string s) => "-" + Regex.Replace(s, "[-_. ]+", "-").Trim('-') + "-";
+    }
 
     /// <summary>
     /// For a shard member (<c>base-00001-of-00002.gguf</c>), the set's base
