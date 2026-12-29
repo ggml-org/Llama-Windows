@@ -11,7 +11,8 @@ namespace LlamaApp.Llama
     /// <param name="BlockCount"><c>{arch}.block_count</c> — transformer layer count.</param>
     /// <param name="EmbeddingLength"><c>{arch}.embedding_length</c> — model width.</param>
     /// <param name="HeadCount"><c>{arch}.attention.head_count</c>, when present.</param>
-    /// <param name="HeadCountKv"><c>{arch}.attention.head_count_kv</c>, when present (GQA models).</param>
+    /// <param name="HeadCountKv"><c>{arch}.attention.head_count_kv</c>, when present (GQA models)
+    /// and the same for every layer — see <see cref="HeadCountKvPerLayer"/> otherwise.</param>
     /// <param name="KeyLength"><c>{arch}.attention.key_length</c> — per-head key dim, when present.</param>
     public sealed record GgufContextInfo(
         string Architecture,
@@ -20,7 +21,24 @@ namespace LlamaApp.Llama
         int EmbeddingLength,
         int? HeadCount,
         int? HeadCountKv,
-        int? KeyLength);
+        int? KeyLength)
+    {
+        /// <summary>
+        /// <c>{arch}.attention.head_count_kv</c> when the header stores it as
+        /// an array: one count per layer, 0 for layers without attention
+        /// (hybrid models such as lfm2, granitehybrid, nemotron_h).
+        /// </summary>
+        public IReadOnlyList<int>? HeadCountKvPerLayer { get; init; }
+
+        /// <summary><c>{arch}.attention.sliding_window</c>, read with <see cref="HeadCountKvPerLayer"/>.</summary>
+        public int? SlidingWindow { get; init; }
+
+        /// <summary><c>{arch}.attention.sliding_window_pattern</c> — which layers slide, when stored per layer.</summary>
+        public IReadOnlyList<bool>? SlidingWindowLayers { get; init; }
+
+        /// <summary><c>{arch}.attention.key_length_swa</c> — the sliding layers' key dim, when it differs.</summary>
+        public int? SlidingKeyLength { get; init; }
+    }
 
     /// <summary>
     /// Reads the context-relevant metadata from a GGUF file's header. Only the
@@ -44,6 +62,9 @@ namespace LlamaApp.Llama
         public const int MaxHeaderBytes = 16 * 1024 * 1024;
 
         private const uint GgufMagic = 0x46554747; // "GGUF", little-endian
+
+        /// <summary>Longest per-layer array accepted — far above any real layer count.</summary>
+        private const int MaxLayers = 4096;
 
         /// <summary>
         /// Opens <paramref name="path"/> and parses the context info from its
@@ -99,12 +120,15 @@ namespace LlamaApp.Llama
             string? arch = null;
             int? contextLength = null, blockCount = null, embeddingLength = null;
             int? headCount = null, headCountKv = null, keyLength = null;
+            int[]? headCountKvPerLayer = null;
+            int? slidingWindow = null, slidingKeyLength = null;
+            bool[]? slidingWindowLayers = null;
 
             // Values seen before general.architecture was known, keyed by full
             // key name (GGUF files have a single architecture, so suffix
             // matches can't collide). Local to this call — Parse can run on
             // several threads concurrently.
-            var early = new Dictionary<string, long>(StringComparer.Ordinal);
+            var early = new Dictionary<string, long[]>(StringComparer.Ordinal);
 
             for (ulong i = 0; i < kvCount; i++)
             {
@@ -121,6 +145,8 @@ namespace LlamaApp.Llama
                 // strings for nothing). general.* keys may be interleaved, so
                 // they don't end the block. The optional attention keys are
                 // arch-prefixed, so they're always seen before this fires.
+                // Per-layer KV heads also need the sliding-window keys, which
+                // follow key_length — read those files to the block's end.
                 var haveRequired = arch is not null && contextLength is not null &&
                                    blockCount is not null && embeddingLength is not null;
                 if (haveRequired &&
@@ -133,7 +159,11 @@ namespace LlamaApp.Llama
 
                 // Numeric metadata values are uint32 in practice, but GGUF
                 // allows several integer widths — read any of them as a long.
-                long? ReadNumeric() => TryReadNumeric(r, type);
+                // The per-layer keys may also be an array, one per layer.
+                long[]? ReadNumeric() =>
+                    type == 9 && IsPerLayerKey(key) ? TryReadLayers(r)
+                    : TryReadNumeric(r, type) is { } n ? [n]
+                    : null;
 
                 switch (key)
                 {
@@ -148,11 +178,11 @@ namespace LlamaApp.Llama
                         // arch-specific branch below is the common path.)
                         var v0 = ReadNumeric();
                         if (v0 is null) return null;
-                        RememberSuffix(k, v0.Value);
+                        early[k] = v0;
                         break;
                     case var k when arch is not null &&
                                     k.StartsWith(arch + ".", StringComparison.Ordinal):
-                        // Only the six wanted keys are read as numbers — every
+                        // Only the wanted keys are read as numbers — every
                         // other arch-prefixed key (rope.freq_base, norm
                         // epsilons, …) is skipped by type. Reading them as
                         // numeric would abort the parse: those are FLOAT32/
@@ -161,15 +191,7 @@ namespace LlamaApp.Llama
                         {
                             var v = ReadNumeric();
                             if (v is null) return null; // wanted key, unexpected type — corrupt
-                            switch (suffix)
-                            {
-                                case "context_length": contextLength = v.Value > 0 ? (int)v.Value : null; break;
-                                case "block_count": blockCount = (int)v.Value; break;
-                                case "embedding_length": embeddingLength = (int)v.Value; break;
-                                case "attention.head_count": headCount = (int)v.Value; break;
-                                case "attention.head_count_kv": headCountKv = (int)v.Value; break;
-                                case "attention.key_length": keyLength = (int)v.Value; break;
-                            }
+                            Assign(suffix, v);
                         }
                         else
                         {
@@ -187,19 +209,50 @@ namespace LlamaApp.Llama
             // architecture key (unusual ordering).
             if (arch is not null)
             {
-                contextLength ??= TakeSuffix(arch + ".context_length");
-                blockCount ??= TakeSuffix(arch + ".block_count");
-                embeddingLength ??= TakeSuffix(arch + ".embedding_length");
-                headCount ??= TakeSuffix(arch + ".attention.head_count");
-                headCountKv ??= TakeSuffix(arch + ".attention.head_count_kv");
-                keyLength ??= TakeSuffix(arch + ".attention.key_length");
+                foreach (var (k, v) in early)
+                    if (k.StartsWith(arch + ".", StringComparison.Ordinal))
+                        Assign(k[(arch.Length + 1)..], v);
             }
 
             return arch is not null && contextLength is > 0 &&
                    blockCount is > 0 && embeddingLength is > 0
                 ? new GgufContextInfo(arch, contextLength.Value, blockCount.Value,
                     embeddingLength.Value, headCount, headCountKv, keyLength)
+                {
+                    HeadCountKvPerLayer = headCountKvPerLayer,
+                    SlidingWindow = slidingWindow,
+                    SlidingWindowLayers = slidingWindowLayers,
+                    SlidingKeyLength = slidingKeyLength,
+                }
                 : null;
+
+            // One value for a scalar key, one per layer for an array.
+            void Assign(string suffix, long[] v)
+            {
+                switch (suffix)
+                {
+                    case "context_length": contextLength = v[0] > 0 ? (int)v[0] : null; break;
+                    case "block_count": blockCount = (int)v[0]; break;
+                    case "embedding_length": embeddingLength = (int)v[0]; break;
+                    // Per-layer counts are 0 on the attention-free layers.
+                    case "attention.head_count": headCount = (int)v.FirstOrDefault(h => h > 0); break;
+                    case "attention.head_count_kv" when v.Length > 1:
+                        headCountKvPerLayer = Array.ConvertAll(v, h => (int)h);
+                        break;
+                    case "attention.head_count_kv": headCountKv = (int)v[0]; break;
+                    case "attention.key_length": keyLength = (int)v[0]; break;
+                    case "attention.key_length_swa": slidingKeyLength = (int)v[0]; break;
+                    case "attention.sliding_window": slidingWindow = (int)v[0]; break;
+                    case "attention.sliding_window_pattern" when v.Length > 1:
+                        slidingWindowLayers = Array.ConvertAll(v, on => on != 0);
+                        break;
+                }
+            }
+
+            static bool IsPerLayerKey(string k) =>
+                k.EndsWith(".attention.head_count", StringComparison.Ordinal) ||
+                k.EndsWith(".attention.head_count_kv", StringComparison.Ordinal) ||
+                k.EndsWith(".attention.sliding_window_pattern", StringComparison.Ordinal);
 
             static bool IsWantedKey(string k) =>
                 k.EndsWith(".context_length", StringComparison.Ordinal) ||
@@ -207,15 +260,16 @@ namespace LlamaApp.Llama
                 k.EndsWith(".embedding_length", StringComparison.Ordinal) ||
                 k.EndsWith(".attention.head_count", StringComparison.Ordinal) ||
                 k.EndsWith(".attention.head_count_kv", StringComparison.Ordinal) ||
-                k.EndsWith(".attention.key_length", StringComparison.Ordinal);
+                k.EndsWith(".attention.key_length", StringComparison.Ordinal) ||
+                k.EndsWith(".attention.key_length_swa", StringComparison.Ordinal) ||
+                k.EndsWith(".attention.sliding_window", StringComparison.Ordinal) ||
+                k.EndsWith(".attention.sliding_window_pattern", StringComparison.Ordinal);
 
             static bool IsWantedSuffix(string s) =>
                 s is "context_length" or "block_count" or "embedding_length" or
-                     "attention.head_count" or "attention.head_count_kv" or "attention.key_length";
-
-            void RememberSuffix(string key, long value) => early[key] = value;
-            int? TakeSuffix(string key) =>
-                early.Remove(key, out var v) ? (int)v : null;
+                     "attention.head_count" or "attention.head_count_kv" or "attention.key_length" or
+                     "attention.key_length_swa" or "attention.sliding_window" or
+                     "attention.sliding_window_pattern";
         }
 
         /// <summary>Reads a GGUF string (uint64 length + UTF-8 bytes); null when truncated.</summary>
@@ -243,6 +297,22 @@ namespace LlamaApp.Llama
             11 => r.ReadInt64(),                     // INT64
             _ => null,
         };
+
+        /// <summary>Reads a GGUF array of integers, one per layer; null when it is
+        /// empty, implausibly long or holds another type.</summary>
+        private static long[]? TryReadLayers(BinaryReader r)
+        {
+            var elemType = r.ReadUInt32();
+            var count = r.ReadUInt64();
+            if (count is 0 or > MaxLayers) return null;
+            var values = new long[count];
+            for (var i = 0; i < values.Length; i++)
+            {
+                if (TryReadNumeric(r, elemType) is not { } v) return null;
+                values[i] = v;
+            }
+            return values;
+        }
 
         /// <summary>
         /// Skips a metadata value of the given GGUF type. True when the value

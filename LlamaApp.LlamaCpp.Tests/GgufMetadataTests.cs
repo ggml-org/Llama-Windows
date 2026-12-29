@@ -89,6 +89,24 @@ public sealed class GgufMetadataTests
         w.Write(count);
     };
 
+    private static Action<BinaryWriter> I32Array(string key, params int[] values) => w =>
+    {
+        WriteKey(w, key);
+        w.Write(9u);  // ARRAY
+        w.Write(5u);  // of INT32
+        w.Write((ulong)values.Length);
+        foreach (var v in values) w.Write(v);
+    };
+
+    private static Action<BinaryWriter> BoolArray(string key, params bool[] values) => w =>
+    {
+        WriteKey(w, key);
+        w.Write(9u);  // ARRAY
+        w.Write(7u);  // of BOOL
+        w.Write((ulong)values.Length);
+        foreach (var v in values) w.Write(v);
+    };
+
     private static GgufContextInfo? Parse(byte[] bytes)
     {
         using var ms = new MemoryStream(bytes);
@@ -206,6 +224,107 @@ public sealed class GgufMetadataTests
         Assert.Equal(8192, info.ContextLength);
         Assert.Equal(24, info.BlockCount);
         Assert.Equal(2048, info.EmbeddingLength);
+    }
+
+    [Fact]
+    public void Per_Layer_Kv_Head_Counts_Are_Summed_Into_The_Estimate()
+    {
+        // LFM2-1.2B: head_count_kv is one INT32 per layer, 0 for the layers
+        // without attention. The array used to be rejected as corrupt, losing
+        // the context length with it.
+        var info = Parse(Gguf(
+            Str("general.architecture", "lfm2"),
+            U32("lfm2.block_count", 16),
+            U32("lfm2.context_length", 128000),
+            U32("lfm2.embedding_length", 2048),
+            U32("lfm2.attention.head_count", 32),
+            I32Array("lfm2.attention.head_count_kv", 0, 0, 8, 0, 0, 8, 0, 0, 8, 0, 8, 0, 8, 0, 8, 0),
+            StrArray("tokenizer.ggml.tokens", "a", "b")));
+
+        Assert.NotNull(info);
+        Assert.Equal(128000, info.ContextLength);
+        // 4096 tokens × 6 attention layers × (8 × 2048 / 32) × 2 (K+V) × 2 (f16) = 48 MiB.
+        Assert.Equal(48L * 1024 * 1024, ContextMemoryEstimate.EstimateKvCacheBytes(4096, info));
+        Assert.Equal(8 * 48L * 1024 * 1024, ContextMemoryEstimate.EstimateKvCacheBytes(32768, info));
+    }
+
+    [Fact]
+    public void Per_Layer_Head_Counts_Resolve_Before_The_Architecture_Key()
+    {
+        // deci stores head_count per layer too; the attention-free layers
+        // carry 0, which must not become the model's head count.
+        var info = Parse(Gguf(
+            I32Array("deci.attention.head_count_kv", 0, 8, 8),
+            I32Array("deci.attention.head_count", 0, 64, 64),
+            U32("deci.block_count", 3),
+            U32("deci.context_length", 131072),
+            U32("deci.embedding_length", 8192),
+            Str("general.architecture", "deci")));
+
+        Assert.NotNull(info);
+        Assert.Equal(131072, info.ContextLength);
+        Assert.Equal(64, info.HeadCount);
+        Assert.Equal(4096L * 2 * (8 * 128) * 2 * 2,
+            ContextMemoryEstimate.EstimateKvCacheBytes(4096, info));
+    }
+
+    [Fact]
+    public void Per_Layer_Kv_Head_Counts_Without_A_Head_Dim_Use_The_Embedding_Width()
+    {
+        var info = Parse(Gguf(
+            Str("general.architecture", "lfm2"),
+            U32("lfm2.block_count", 3),
+            U32("lfm2.context_length", 128000),
+            U32("lfm2.embedding_length", 2048),
+            I32Array("lfm2.attention.head_count_kv", 0, 8, 8)));
+
+        Assert.NotNull(info);
+        Assert.Equal(4096L * 2 * 2048 * 2 * 2,
+            ContextMemoryEstimate.EstimateKvCacheBytes(4096, info));
+    }
+
+    [Fact]
+    public void Sliding_Window_Layers_Stop_Growing_With_The_Context()
+    {
+        // Gemma-4-26B: 25 sliding-window layers (8 KV heads × 256) and 5 full
+        // ones (2 × 512). The sliding-window keys come after key_length, so
+        // the "all attention keys seen" early exit must not cut them off.
+        var layers = Enumerable.Range(1, 30).ToArray();
+        var info = Parse(Gguf(
+            Str("general.architecture", "gemma4"),
+            U32("gemma4.block_count", 30),
+            U32("gemma4.context_length", 262144),
+            U32("gemma4.embedding_length", 2816),
+            U32("gemma4.attention.head_count", 16),
+            I32Array("gemma4.attention.head_count_kv", [.. layers.Select(i => i % 6 == 0 ? 2 : 8)]),
+            U32("gemma4.attention.key_length", 512),
+            U32("gemma4.attention.sliding_window", 1024),
+            BoolArray("gemma4.attention.sliding_window_pattern", [.. layers.Select(i => i % 6 != 0)]),
+            U32("gemma4.attention.key_length_swa", 256),
+            StrArray("tokenizer.ggml.tokens", "a", "b")));
+
+        Assert.NotNull(info);
+        Assert.Equal(262144, info.ContextLength);
+        // 4k is below the 4 × 1024 + 512 window cells: every layer holds it all.
+        Assert.Equal(4096L * (25 * 8 * 256 + 5 * 2 * 512) * 2 * 2,
+            ContextMemoryEstimate.EstimateKvCacheBytes(4096, info));
+        Assert.Equal((4608L * 25 * 8 * 256 + 262144L * 5 * 2 * 512) * 2 * 2,
+            ContextMemoryEstimate.EstimateKvCacheBytes(262144, info));
+    }
+
+    [Theory]
+    [InlineData(5u, 0ul)]             // empty
+    [InlineData(5u, ulong.MaxValue)]  // implausible layer count
+    [InlineData(5u, 4ul)]             // elements missing (truncated)
+    [InlineData(6u, 1ul)]             // FLOAT32 elements
+    public void Parse_Rejects_A_Malformed_Per_Layer_Array(uint elemType, ulong count)
+    {
+        Assert.Null(Parse(Gguf(
+            Str("general.architecture", "lfm2"),
+            U32("lfm2.block_count", 4),
+            U32("lfm2.context_length", 128000),
+            U32("lfm2.embedding_length", 2048),
+            RawArray("lfm2.attention.head_count_kv", elemType, count))));
     }
 
     [Fact]
