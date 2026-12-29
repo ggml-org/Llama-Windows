@@ -27,6 +27,9 @@ namespace LlamaApp.HuggingFace
         /// <summary>Whether the catalog marks this family as featured.</summary>
         public bool Featured { get; init; }
 
+        /// <summary>Embedding models accept text but do not generate chat replies.</summary>
+        public bool Embedding { get; init; }
+
         /// <summary>The family's parameter sizes in catalog order.</summary>
         public IReadOnlyList<ModelFamilySize> Sizes { get; init; } = new List<ModelFamilySize>();
     }

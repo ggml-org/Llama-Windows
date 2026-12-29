@@ -818,7 +818,11 @@ public sealed class ModelItem : IModel, INotifyPropertyChanged
     /// avatar fallback chain of their own.
     /// </summary>
     public static ImageSource ResolveLogoOrGeneric(string? brand) =>
-        ResolveLogo(brand) ?? GenericLogo;
+        ResolveLogoOrGeneric(brand, null, UseLightLogos);
+
+    // Independent windows can have a different effective theme from the tray.
+    internal static ImageSource ResolveLogoOrGeneric(string? brand, string? family, bool useLightLogos) =>
+        ResolveLogoFile((BrandToLogo(brand) ?? BrandToLogo(family) ?? "gguf") + (useLightLogos ? ".light" : ""));
 
     /// <summary>
     /// The generic model icon (a chip glyph, <c>Assets/Logos/gguf.svg</c>): the

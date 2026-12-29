@@ -243,6 +243,12 @@ internal sealed class TrayIconManager : IDisposable
             running ? "Stop server" : "Start server",
             (_, _) => Enqueue(() =>
             {
+                // First-run setup owns the server while it is open or still
+                // draining after close: bring it forward instead of racing
+                // its installer/StartServer. Checked at execution time so a
+                // menu opened before onboarding appeared still defers.
+                if ((App.Current as App)?.TryActivateOnboarding() == true)
+                    return;
                 // Stop only ever kills a managed server (StopServer leaves
                 // externally-launched ones alone); Start re-enters the usual
                 // ensure path, which adopts an already-running server
