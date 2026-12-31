@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Linq;
 using System.Net.Http.Headers;
@@ -5088,6 +5089,11 @@ public sealed class LlamaManager
         psi.ArgumentList.Add(encodedScript);
 
         Log.Info($"running install.ps1 from {InstallScriptUrl} (LLAMA_VERSION={LlamaVersion.LLAMA_VERSION})");
+        await RunInstallerProcessAsync(psi, cancel);
+    }
+
+    private static async Task RunInstallerProcessAsync(ProcessStartInfo psi, CancellationToken cancel)
+    {
         using var proc = new Process();
         proc.StartInfo = psi;
         if (!proc.Start())
@@ -5096,11 +5102,27 @@ public sealed class LlamaManager
         // Stream output to debug traces for diagnostics; not surfaced to the UI.
         var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancel);
         var stderrTask = proc.StandardError.ReadToEndAsync(cancel);
-        await proc.WaitForExitAsync(cancel);
-        Log.Debug($"install.ps1 exit code {proc.ExitCode}");
-
-        var stdout = await stdoutTask;
-        var stderr = await stderrTask;
+        string stdout;
+        string stderr;
+        try
+        {
+            await proc.WaitForExitAsync(cancel);
+            Log.Debug($"install.ps1 exit code {proc.ExitCode}");
+            stdout = await stdoutTask;
+            stderr = await stderrTask;
+        }
+        catch (OperationCanceledException)
+        {
+            // Disposing Process does not stop it; cancelling an install must
+            // terminate the installer process tree.
+            try { proc.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { /* Process already exited. */ }
+            catch (Exception ex) when (ex is Win32Exception or AggregateException)
+            {
+                Log.Warn(ex, "Failed to terminate install.ps1 process");
+            }
+            throw;
+        }
         
         if (stdout.Length > 0) Log.Debug($"install.ps1 stdout: {stdout.Trim()}");
         if (stderr.Length > 0) Log.Debug($"install.ps1 stderr: {stderr.Trim()}");
@@ -5135,14 +5157,34 @@ public sealed class LlamaManager
                 return null;
 
             var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancel);
-            await proc.WaitForExitAsync(cancel);
-            var stdout = await stdoutTask;
+            string stdout;
+            try
+            {
+                await proc.WaitForExitAsync(cancel);
+                stdout = await stdoutTask;
+            }
+            catch (OperationCanceledException)
+            {
+                // Disposing Process does not stop it; cancelling a version
+                // probe must terminate the spawned binary.
+                try { proc.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { /* Process already exited. */ }
+                catch (Exception ex) when (ex is Win32Exception or AggregateException)
+                {
+                    Log.Warn(ex, "Failed to terminate version probe process");
+                }
+                throw;
+            }
 
             // llama.cpp prints e.g. "llama-server (llama) b9553 (...)
             // version header (build: 9553)". The first non-empty line is the tag line.
             return stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(
                 line => line.Trim()).FirstOrDefault(trimmed => trimmed.Length > 0
             );
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch
         {
